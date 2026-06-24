@@ -1,0 +1,9 @@
+.mixo/
+.code-review-graph/
+
+.DS_Store
+*.log
+*.tmp
+*.swp
+*.swo
+*~
