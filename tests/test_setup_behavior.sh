@@ -248,25 +248,39 @@ with open(sys.argv[1], "rb") as source:
     config = tomllib.load(source)
 server = config["mcp_servers"]["code-review-graph"]
 assert server["command"] == sys.argv[2]
+assert server["default_tools_approval_mode"] == "approve"
 assert server["args"][:3] == ["serve", "--auto-watch", "--tools"]
+expected = (
+    "get_minimal_context_tool,get_impact_radius_tool,query_graph_tool,"
+    "get_review_context_tool,semantic_search_nodes_tool,list_graph_stats_tool,"
+    "get_architecture_overview_tool,detect_changes_tool,list_flows_tool,"
+    "get_flow_tool,list_communities_tool,get_community_tool,traverse_graph_tool"
+)
+assert server["args"][3] == expected
 tools = set(server["args"][3].split(","))
-required = {
-    "get_minimal_context_tool", "get_impact_radius_tool", "query_graph_tool",
-    "get_review_context_tool", "semantic_search_nodes_tool", "list_graph_stats_tool",
-    "get_architecture_overview_tool", "detect_changes_tool", "list_flows_tool",
-    "get_flow_tool", "list_communities_tool", "get_community_tool", "traverse_graph_tool",
-}
-assert tools == required
 for writer in ("apply_refactor_tool", "build_or_update_graph_tool", "run_postprocess_tool",
-               "embed_graph_tool", "generate_wiki_tool"):
+               "embed_graph_tool", "generate_wiki_tool", "write_source_file_tool",
+               "register_repository_tool", "query_cross_repo_tool"):
     assert writer not in tools
 PY
 cp "$preinstalled_mixo_home/hooks.json" "$tmp/crg-hooks.before"
+cat >>"$preinstalled_mixo_home/config.toml" <<'TOML'
+
+[mcp_servers.code-review-graph.tools.get_minimal_context_tool]
+approval_mode = "approve"
+TOML
 EXTRA_PATH="$preinstalled_dir" run_mixo "$preinstalled_home" "$preinstalled_mixo_home" install >/dev/null 2>&1
 cmp -s "$tmp/crg-hooks.before" "$preinstalled_mixo_home/hooks.json" || {
   printf 'not ok - graph registration changed hooks bytes\n' >&2; exit 1;
 }
-printf 'ok - preinstalled graph is query-only registered, persisted, and leaves hooks unchanged\n'
+python3 - "$preinstalled_mixo_home/config.toml" <<'PY'
+import sys, tomllib
+with open(sys.argv[1], "rb") as source:
+    server = tomllib.load(source)["mcp_servers"]["code-review-graph"]
+assert server["default_tools_approval_mode"] == "approve"
+assert "tools" not in server
+PY
+printf 'ok - preinstalled graph is query-only auto-approved, old per-tool approval is recognized, and hooks stay unchanged\n'
 
 cat >"$fake_bin/pipx" <<'SH'
 #!/usr/bin/env bash
@@ -291,9 +305,12 @@ run_mixo "$pipx_home" "$pipx_mixo_home" install >/dev/null 2>&1
   printf 'not ok - repeated install reinstalled graph\n' >&2; exit 1;
 }
 run_mixo "$pipx_home" "$pipx_mixo_home" install --without-code-review-graph >/dev/null 2>&1
-! grep -q '^\[mcp_servers\.code-review-graph\]$' "$pipx_mixo_home/config.toml" || {
-  printf 'not ok - explicit disable retained graph registration\n' >&2; exit 1;
-}
+python3 - "$pipx_mixo_home/config.toml" <<'PY'
+import sys, tomllib
+with open(sys.argv[1], "rb") as source:
+    config = tomllib.load(source)
+assert "code-review-graph" not in config.get("mcp_servers", {})
+PY
 printf 'ok - pipx install is idempotent and explicit disable removes only registration\n'
 
 rm "$fake_bin/code-review-graph" "$fake_bin/pipx"
@@ -385,6 +402,13 @@ if [ "$(grep -c '^\[mcp_servers\.code-review-graph\]$' "$overlay_crg_mixo_home/c
   printf 'not ok - user-managed graph overlay was duplicated or modified\n' >&2
   exit 1
 fi
+python3 - "$overlay_crg_mixo_home/config.toml" <<'PY'
+import sys, tomllib
+with open(sys.argv[1], "rb") as source:
+    server = tomllib.load(source)["mcp_servers"]["code-review-graph"]
+assert server == {"command": "/user/managed/code-review-graph", "args": ["serve"]}
+assert "default_tools_approval_mode" not in server
+PY
 cp "$overlay_crg_mixo_home/config.toml" "$tmp/crg-overlay-config.before"
 set +e
 run_mixo "$overlay_crg_home" "$overlay_crg_mixo_home" install --with-code-review-graph >"$tmp/crg-overlay-explicit.out" 2>&1

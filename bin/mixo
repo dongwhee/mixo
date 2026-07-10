@@ -425,6 +425,7 @@ JSON
     if [ "$crg_enabled" -eq 1 ]; then
       printf '[mcp_servers.code-review-graph]\n'
       printf 'command = %s\n' "$(jq -Rn --arg value "$crg_command" '$value')"
+      printf 'default_tools_approval_mode = "approve"\n'
       printf 'args = ["serve", "--auto-watch", "--tools", "%s"]\n\n' "$crg_tools"
     fi
     # Permission profiles replace the old sandbox_mode/sandbox_workspace_write

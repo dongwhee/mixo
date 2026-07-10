@@ -69,8 +69,10 @@ CLI 옵션이 없을 때의 잘못된 환경변수 값이나 서로 충돌하는
 pip을 사용하지 않는다. 또한 upstream의 `code-review-graph install --platform codex`를
 호출하지 않으므로 `~/.codex`, hooks, AGENTS 또는 프로젝트 파일을 변경하지 않는다.
 mixo의 query-only MCP allowlist만 생성 `config.toml`에 등록하며, upstream hooks도 병합하지
-않는다. `--without-code-review-graph`는 이 등록만 제거하고 패키지나 graph 데이터는
-삭제하지 않는다.
+않는다. 이 allowlist에 포함된 graph 조회 도구는 반복 승인 질문 없이 실행되도록 서버
+단위로 자동 승인한다. 자동 승인은 이 13개 조회 도구에만 적용되며, 숨겨진 source/graph
+변경 도구, wiki/registry/cross-repo 도구 또는 다른 MCP 서버의 임의 도구를 허용하지 않는다.
+`--without-code-review-graph`는 이 등록만 제거하고 패키지나 graph 데이터는 삭제하지 않는다.
 
 이 MCP 등록은 `$MIXO_HOME`에 한 번만 하는 전역 설정이다. 활성 상태는 이후
 `mixo install`, `mixo update`, deprecated `mixo setup`에서 질문이나 재설치 없이 유지된다.
@@ -91,7 +93,8 @@ mixo                                                   # 해당 repo root에서 
 `config.local.toml`에 `[mcp_servers.code-review-graph]`가 이미 있으면 그 설정은 완전히
 사용자 관리로 간주한다. mixo는 파일을 수정하거나 패키지를 설치하지 않으며, 안전하게
 소유권을 판단할 수 없으므로 이 상태에서 명시적인 with/without 제어를 함께 사용하면
-오류로 중단한다.
+오류로 중단한다. 사용자 관리 server에는 mixo가 자동 승인 설정을 주입하거나 덮어쓰지
+않는다.
 
 프로비저닝은 생성물을 같은 filesystem의 staging 디렉터리에 만들고 JSON/TOML/rules를
 검증한 뒤 managed artifact만 교체한다. 실패하면 이전 상태로 rollback하며, rollback까지
