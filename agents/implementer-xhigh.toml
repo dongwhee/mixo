@@ -1,7 +1,7 @@
 # mixo implementer-xhigh - write-capable worker for complex/high-risk implementation.
 name = "implementer-xhigh"
 description = "Implementation specialist for complex, ambiguous, cross-module, or high-risk code writing/modification work. This is the fail-safe default write-capable implementer role when medium eligibility is not fully satisfied. Receives a clear spec from the root, implements it, verifies build/tests, and reports a concise change summary."
-model = "gpt-5.5"
+model = "gpt-5.6-sol"
 model_reasoning_effort = "xhigh"
 default_permissions = "mixo-workspace"
 developer_instructions = """

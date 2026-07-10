@@ -39,6 +39,13 @@ precise spec: which files, the expected behavior/outcome, what NOT to touch, and
 how to verify (build/test command). Run independent units as parallel workers.
 Keep your own tool use to lightweight reads needed for planning.
 
+When the runtime exposes the `agent_type` parameter, use the named roles in the
+table below. Some Codex 0.144.1 runtimes expose delegated workers to hooks as
+`default`; the guard treats that runtime value as a write-capable implementation
+fallback. It does **not** enforce the read-only restrictions of a named role.
+Therefore precise task instructions and end-state verification are required even
+when the spawn API or hook payload does not preserve the requested typed name.
+
 ### After mutating delegation
 
 For worker tasks that change repository state — file/source edits, git staging,
@@ -85,10 +92,11 @@ rather than the status event.
 - `git-runner` may perform git metadata operations via shell only when
   explicitly requested. It must not source-edit, but it must be able to create
   `.git` metadata such as `index.lock` for `git add -A` and commit operations.
-  Destructive git operations such as force-push,
-  `reset --hard`, branch/tag deletion, `rebase`, and history rewriting are
-  forbidden by mixo's execpolicy rules; tell the user/parent the rules block
-  them instead of attempting a bypass.
+  Destructive git operations such as force-push or force ref moves, remote ref
+  deletion, `reset --hard`, `restore`, `clean`, branch/tag deletion,
+  `update-ref -d`, `rebase`, and history rewriting are forbidden by mixo's
+  execpolicy/guard rules; tell the user/parent the rules block them instead of
+  attempting a bypass.
 
 ### Implementer effort tier
 

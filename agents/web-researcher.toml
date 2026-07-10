@@ -2,7 +2,7 @@
 # (read-only enforced by agent_type). It researches and reports; never edits.
 name = "web-researcher"
 description = "Dedicated to external research. Gathers facts via web search and document fetches, evaluates sources, and reports conclusions only, with citations. Use whenever external information is needed — library comparisons, spec/doc verification, latest trends."
-model = "gpt-5.5"
+model = "gpt-5.6-terra"
 # effort/model may be overridden by the parent runtime (best-effort, unverified).
 model_reasoning_effort = "medium"
 default_permissions = "mixo-readonly"

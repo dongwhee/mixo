@@ -5,22 +5,26 @@
 # The default mixo checkpoint path is the built-in Codex `advisor` subagent.
 # This helper remains available for external/manual transcript-aware advice and
 # for sessions launched with MIXO_ADVISOR_BACKEND=claude (or
-# `mixo --advisor claude`). It renders the current Codex rollout, appends an
-# optional focus question, and asks the selected external helper backend for
-# concise advice. Direct/manual use can still select the Codex helper backend.
+# `mixo --advisor claude`). It renders the exact Codex rollout when a thread id
+# is available (otherwise warns and uses the most recent rollout), appends an
+# optional focus question, keeps the most recent 100k transcript characters,
+# and sends the prompt over stdin to the selected helper backend. Direct/manual
+# use can still select the Codex helper backend. Transcript contents may include
+# private prompts, repository data, and tool outputs.
 #
 # Usage:
 #   bash scripts/advisor.sh ["<optional focus question>"]
 #
 # Settings:
 #   MIXO_ADVISOR_BACKEND       codex (default) | claude
-#   MIXO_ADVISOR_CODEX_MODEL   optional codex -m override for the advisor
+#   MIXO_ADVISOR_CODEX_MODEL   default: gpt-5.6-sol
 #   MIXO_ADVISOR_CODEX_EFFORT  default: xhigh
 #   MIXO_ADVISOR_CLAUDE_MODEL  default: opus
 #
 # Graceful failure:
-#   - selected CLI missing      -> clear message, exit 1.
-#   - transcript not found      -> advise from the focus arg alone.
+#   - selected CLI missing       -> clear message, exit 1.
+#   - exact transcript not found -> advise from focus alone, never another session.
+#   - malformed/unrenderable transcript -> clear message, exit 1.
 #   - no transcript AND no focus -> clear message, exit 1.
 
 set -uo pipefail
@@ -28,7 +32,7 @@ set -uo pipefail
 FOCUS="${1:-}"
 BACKEND="${MIXO_ADVISOR_BACKEND:-${MIXO_ADVISOR:-codex}}"
 CODEX_EFFORT="${MIXO_ADVISOR_CODEX_EFFORT:-xhigh}"
-CODEX_MODEL="${MIXO_ADVISOR_CODEX_MODEL:-}"
+CODEX_MODEL="${MIXO_ADVISOR_CODEX_MODEL:-gpt-5.6-sol}"
 CLAUDE_MODEL="${MIXO_ADVISOR_CLAUDE_MODEL:-opus}"
 CHAR_CAP=100000
 
@@ -58,39 +62,82 @@ if [ -n "${CODEX_THREAD_ID:-}" ]; then
     rollout="$candidate"
     break
   done
-fi
-# Fallback: most-recently-modified rollout (less reliable under concurrency).
-if [ -z "$rollout" ]; then
+  if [ -z "$rollout" ]; then
+    echo "mixo-advisor: no rollout found for CODEX_THREAD_ID '$CODEX_THREAD_ID'; another session will not be used." >&2
+  fi
+else
+  # Without an exact thread id, recency is the only available selection signal.
+  # Warn because this is less reliable when several sessions run concurrently.
   for candidate in "$SESS"/*/*/*/rollout-*.jsonl; do
     [ -f "$candidate" ] || continue
     if [ -z "$rollout" ] || [ "$candidate" -nt "$rollout" ]; then
       rollout="$candidate"
     fi
   done
+  if [ -n "$rollout" ]; then
+    echo "mixo-advisor: CODEX_THREAD_ID is unset; using the most recently modified rollout." >&2
+  fi
 fi
 
 # ---- render the transcript --------------------------------------------------
 
 transcript=""
 if [ -n "$rollout" ] && [ -f "$rollout" ]; then
-  if command -v jq >/dev/null 2>&1; then
-    transcript=$(jq -r '
-      select(.type=="response_item") | .payload as $p |
-      if $p.type=="message" then
-        ($p.role // "?") as $role |
-        ($p.content // [] | map(.text // "") | join("")) as $text |
-        if ($text|length) > 0 then "[" + ($role|ascii_upcase) + "]\n" + $text + "\n" else empty end
-      elif $p.type=="function_call" then
-        "[TOOL CALL] " + ($p.name // "?") + " " + ($p.arguments // "" | tostring) + "\n"
-      elif $p.type=="custom_tool_call" then
-        "[TOOL CALL] " + ($p.name // "?") + " " + ($p.input // "" | tostring) + "\n"
-      elif $p.type=="function_call_output" then
-        "[TOOL OUTPUT] " + ($p.output // "" | tostring) + "\n"
-      else empty end
-    ' "$rollout" 2>/dev/null)
-  else
-    echo "mixo-advisor: 'jq' not found - sending the raw rollout (less readable)." >&2
-    transcript=$(cat "$rollout")
+  if ! command -v jq >/dev/null 2>&1; then
+    echo "mixo-advisor: 'jq' not found - cannot safely render rollout JSONL." >&2
+    exit 1
+  fi
+  if ! transcript=$(jq -r '
+    def scalar_or_json:
+      if . == null then ""
+      elif type == "string" then .
+      else tojson
+      end;
+    def content_text:
+      if type == "array" then
+        map(
+          if type == "string" then .
+          elif .text? != null then .text
+          elif .input_text? != null then .input_text
+          elif .output_text? != null then .output_text
+          else tojson
+          end
+        ) | join("")
+      else scalar_or_json
+      end;
+
+    if .type == "response_item" then
+      .payload as $p |
+      if $p.type == "message" then
+        ($p.role // "unknown" | tostring | ascii_upcase) as $role |
+        ($p.content // [] | content_text) as $text |
+        if ($text | length) > 0 then "[" + $role + "]\n" + $text + "\n" else empty end
+      elif $p.type == "agent_message" then
+        ($p.author // "unknown" | tostring) as $author |
+        ($p.recipient // "unknown" | tostring) as $recipient |
+        ($p.content // [] | content_text) as $text |
+        if ($text | length) > 0 then
+          "[AGENT MESSAGE " + $author + " -> " + $recipient + "]\n" + $text + "\n"
+        else empty
+        end
+      elif $p.type == "function_call" then
+        "[FUNCTION CALL] " + ($p.name // "unknown" | tostring) + " " + ($p.arguments | scalar_or_json) + "\n"
+      elif $p.type == "custom_tool_call" then
+        "[CUSTOM TOOL CALL] " + ($p.name // "unknown" | tostring) + " " + ($p.input | scalar_or_json) + "\n"
+      elif $p.type == "function_call_output" then
+        "[FUNCTION OUTPUT] " + ($p.output | scalar_or_json) + "\n"
+      elif $p.type == "custom_tool_call_output" then
+        "[CUSTOM TOOL OUTPUT] " + ($p.output | scalar_or_json) + "\n"
+      else empty
+      end
+    elif .type == "event_msg" and .payload.type == "agent_message" then
+      (.payload.message // "" | scalar_or_json) as $message |
+      if ($message | length) > 0 then "[AGENT MESSAGE]\n" + $message + "\n" else empty end
+    else empty
+    end
+  ' "$rollout" 2>/dev/null); then
+    echo "mixo-advisor: failed to parse or render rollout '$rollout'; refusing to send a partial transcript." >&2
+    exit 1
   fi
 fi
 
@@ -148,13 +195,10 @@ consult_codex() {
     --sandbox read-only
     -c "model_reasoning_effort=\"$CODEX_EFFORT\""
   )
-  if [ -n "$CODEX_MODEL" ]; then
-    args+=(-m "$CODEX_MODEL")
-  fi
+  args+=(-m "$CODEX_MODEL")
 
-  codex "${args[@]}" "${ADVISOR_SYSTEM}
-
-${prompt}"
+  # Keep the potentially large/private transcript out of the process argv.
+  printf '%s\n\n%s\n' "$ADVISOR_SYSTEM" "$prompt" | codex "${args[@]}" -
 }
 
 consult_claude() {
@@ -164,7 +208,8 @@ consult_claude() {
     exit 1
   fi
 
-  claude -p "$prompt" --model "$CLAUDE_MODEL" --append-system-prompt "$ADVISOR_SYSTEM"
+  # Claude print mode accepts text input on stdin when no prompt arg is given.
+  printf '%s\n' "$prompt" | claude -p --input-format text --model "$CLAUDE_MODEL" --append-system-prompt "$ADVISOR_SYSTEM"
 }
 
 case "$BACKEND" in

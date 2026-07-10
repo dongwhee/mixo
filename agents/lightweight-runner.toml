@@ -2,7 +2,7 @@
 # It runs low-risk one-shot commands or inspects local images/screenshots.
 name = "lightweight-runner"
 description = "Lightweight helper for low-risk, single-shot command execution or screenshot/image inspection. Use for one-off shell/script execution where only a pass/fail or short summary is needed, or for viewing an image file and reporting what it shows. Do not use for multi-step investigation, code edits, destructive operations, or tasks where the parent needs raw output verbatim."
-model = "gpt-5.5"
+model = "gpt-5.6-luna"
 # effort/model may be overridden by the parent runtime (best-effort, unverified).
 model_reasoning_effort = "low"
 default_permissions = "mixo-readonly"

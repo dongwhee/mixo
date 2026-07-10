@@ -16,15 +16,15 @@
 #   update     git pull the repo, then refresh the provisioned $MIXO_HOME
 #
 # Usage:  mixo [--orch MODEL] [--advisor codex|claude]
-#                                 plan-only orchestrator (effort xhigh, guard active)
+#                                 plan-only orchestrator (GPT-5.6 Sol/high, guard active)
 #                                 advisor: codex built-in subagent (default) or Claude helper
 #         mixo --help
 #
 # $MIXO_HOME layout (created/refreshed by `install` and `update`):
 #   config.toml        REGENERATED every provisioning run — do NOT edit by hand
-#   config.local.toml  user-managed overlay, appended verbatim to config.toml and
-#                      NEVER overwritten — edit THIS for custom config that must persist
-#   hooks.json   PreToolUse matcher apply_patch|exec_command -> the mixo guard
+#   config.local.toml  user-managed overlay, merged at TOML top-level and NEVER
+#                      overwritten — edit THIS for custom config that must persist
+#   hooks.json   PreToolUse matcher apply_patch|exec_command|write_stdin -> guard
 #   rules/       execpolicy rules for fail-closed destructive git operations
 #   auth.json    SYMLINK to ~/.codex/auth.json (stays fresh across re-auth)
 set -uo pipefail
@@ -69,6 +69,8 @@ self=$(resolve_self "$0")
 repo=$(cd "$(dirname "$self")/.." && pwd)
 
 MIXO_HOME=${MIXO_HOME:-$HOME/.mixo/home}
+managed_marker_content="mixo-managed-v1"
+managed_artifacts=".mixo-managed config.toml hooks.json auth.json agents rules"
 # User-managed config overlay, appended verbatim to the generated config.toml by
 # provisioning. Never overwritten by provisioning — this is the stable place for
 # manual config customizations to survive re-provisioning.
@@ -80,6 +82,12 @@ agent_src_dir="$repo/agents"
 rules_src="$repo/rules/git.rules"
 advisor_src="$repo/scripts/advisor.sh"
 advisor_cmd="bash $(shell_quote "$advisor_src")"
+crg_enabled=0
+crg_command=""
+crg_control=""
+crg_package_installed=0
+crg_command_name="code-review-graph"
+crg_tools="get_minimal_context_tool,get_impact_radius_tool,query_graph_tool,get_review_context_tool,semantic_search_nodes_tool,list_graph_stats_tool,get_architecture_overview_tool,detect_changes_tool,list_flows_tool,get_flow_tool,list_communities_tool,get_community_tool,traverse_graph_tool"
 
 # ---- install / uninstall / update -------------------------------------------
 
@@ -89,31 +97,87 @@ dst="$HOME/.local/bin/mixo"
 src="$repo/bin/mixo"
 # mixo's own backup dir for an existing real file at the link destination.
 backup_dir="${MIXO_BACKUP_DIR:-$HOME/.mixo/backups/mixo}"
+backup="$backup_dir/$(basename "$dst")"
+
+launcher_conflict_preflight() {
+  if [ -L "$dst" ] && [ "$(readlink "$dst")" = "$src" ]; then
+    return 0
+  fi
+  if { [ -e "$dst" ] || [ -L "$dst" ]; } \
+    && { [ -e "$backup" ] || [ -L "$backup" ]; }; then
+    echo "mixo: cannot install: $dst is not managed and backup already exists at $backup" >&2
+    return 1
+  fi
+}
 
 cmd_install() {
-  mkdir -p "$(dirname "$dst")" || return 1
-  if [ -e "$dst" ] && [ ! -L "$dst" ]; then
-    mkdir -p "$backup_dir" || return 1
-    mv "$dst" "$backup_dir/$(basename "$dst")" || return 1
-    echo "mixo: backed up $dst -> $backup_dir/$(basename "$dst")"
-  fi
-  ln -sfn "$src" "$dst" || return 1
-  echo "mixo: linked   $dst"
+  local backed_up=0
+
+  launcher_conflict_preflight || return 1
+  prepare_code_review_graph install || return $?
   echo "mixo: provisioning codex home ($MIXO_HOME)..."
-  provision_home || return 1
+  if ! provision_home; then
+    if [ "$crg_package_installed" -eq 1 ]; then
+      echo "mixo: note — the external code-review-graph package was installed successfully and cannot be rolled back automatically." >&2
+    fi
+    return 1
+  fi
+
+  if [ -L "$dst" ] && [ "$(readlink "$dst")" = "$src" ]; then
+    echo "mixo: launcher already linked at $dst"
+    echo "mixo: install complete (repo: $repo)"
+    return 0
+  fi
+
+  mkdir -p "$(dirname "$dst")" || return 1
+  if [ -e "$dst" ] || [ -L "$dst" ]; then
+    if [ -e "$backup" ] || [ -L "$backup" ]; then
+      echo "mixo: cannot install: $dst is not managed and backup already exists at $backup" >&2
+      return 1
+    fi
+    mkdir -p "$backup_dir" || return 1
+    mv "$dst" "$backup" || return 1
+    backed_up=1
+    echo "mixo: backed up $dst -> $backup"
+  fi
+
+  if ! ln -s "$src" "$dst"; then
+    echo "mixo: failed to link $dst" >&2
+    if [ "$backed_up" -eq 1 ] && { [ ! -e "$dst" ] && [ ! -L "$dst" ]; }; then
+      if mv "$backup" "$dst"; then
+        echo "mixo: restored $dst after link failure" >&2
+        rmdir "$backup_dir" 2>/dev/null || :
+      else
+        echo "mixo: warning: could not restore $dst from $backup" >&2
+      fi
+    fi
+    return 1
+  fi
+  echo "mixo: linked   $dst"
   echo "mixo: install complete (repo: $repo)"
 }
 
 cmd_uninstall() {
   if [ -L "$dst" ] && [ "$(readlink "$dst")" = "$src" ]; then
-    rm "$dst"
+    rm "$dst" || return 1
     echo "mixo: removed  $dst"
   fi
-  if [ -e "$backup_dir/$(basename "$dst")" ]; then
-    mv "$backup_dir/$(basename "$dst")" "$dst"
+
+  if [ -e "$dst" ] || [ -L "$dst" ]; then
+    if [ -e "$backup" ] || [ -L "$backup" ]; then
+      echo "mixo: cannot restore $backup: $dst is occupied by an unmanaged launcher" >&2
+      return 1
+    fi
+    echo "mixo: preserving unmanaged launcher at $dst"
+  elif [ -e "$backup" ] || [ -L "$backup" ]; then
+    mkdir -p "$(dirname "$dst")" || return 1
+    mv "$backup" "$dst" || return 1
     echo "mixo: restored $dst"
   fi
-  rmdir "$backup_dir" 2>/dev/null
+
+  if [ -d "$backup_dir" ]; then
+    rmdir "$backup_dir" || return 1
+  fi
   echo "mixo: uninstall complete"
   echo "mixo: NOTE — provisioned state in $MIXO_HOME is left in place; remove it"
   echo "      manually (rm -rf ~/.mixo) if you no longer want it."
@@ -122,6 +186,7 @@ cmd_uninstall() {
 cmd_update() {
   git -C "$repo" pull --ff-only || return 1
   echo "mixo: pulled latest changes (repo: $repo)"
+  prepare_code_review_graph update || return $?
   echo "mixo: refreshing codex home ($MIXO_HOME)..."
   provision_home || return 1
   echo "mixo: update complete"
@@ -129,10 +194,172 @@ cmd_update() {
 
 # ---- config provisioning ----------------------------------------------------
 
-# Write $MIXO_HOME/{config.toml,hooks.json,auth.json}. config.toml top-level keys
-# (developer_instructions, root reasoning effort) MUST precede any [table]
-# header — TOML scoping rule.
-# Preserves an existing [hooks.state] trust block only when the previously
+overlay_crg_status() {
+  [ -f "$local_overlay" ] || return 1
+  python3 - "$local_overlay" <<'PY'
+import sys, tomllib
+try:
+    with open(sys.argv[1], "rb") as source:
+        config = tomllib.load(source)
+except (OSError, tomllib.TOMLDecodeError) as exc:
+    print(f"mixo: invalid config.local.toml: {exc}", file=sys.stderr)
+    raise SystemExit(2)
+servers = config.get("mcp_servers", {})
+raise SystemExit(0 if isinstance(servers, dict) and "code-review-graph" in servers else 1)
+PY
+}
+
+existing_managed_crg_command() {
+  [ -f "$MIXO_HOME/config.toml" ] || return 1
+  python3 - "$MIXO_HOME/config.toml" <<'PY'
+import sys, tomllib
+try:
+    with open(sys.argv[1], "rb") as source:
+        config = tomllib.load(source)
+except (OSError, tomllib.TOMLDecodeError):
+    raise SystemExit(1)
+server = config.get("mcp_servers", {}).get("code-review-graph")
+if not isinstance(server, dict):
+    raise SystemExit(1)
+command = server.get("command")
+args = server.get("args")
+if not isinstance(command, str) or args != ["serve", "--auto-watch", "--tools", "get_minimal_context_tool,get_impact_radius_tool,query_graph_tool,get_review_context_tool,semantic_search_nodes_tool,list_graph_stats_tool,get_architecture_overview_tool,detect_changes_tool,list_flows_tool,get_flow_tool,list_communities_tool,get_community_tool,traverse_graph_tool"]:
+    raise SystemExit(1)
+print(command, end="")
+PY
+}
+
+resolve_crg_executable() {
+  local candidate
+  candidate=$(command -v "$crg_command_name" 2>/dev/null) || return 1
+  case "$candidate" in
+    /*) ;;
+    *) candidate=$(cd "$(dirname "$candidate")" && pwd -P)/$(basename "$candidate") ;;
+  esac
+  if ! "$candidate" --version >/dev/null 2>&1; then
+    echo "mixo: '$candidate --version' failed; refusing code-review-graph integration." >&2
+    return 1
+  fi
+  crg_command=$candidate
+}
+
+install_crg_package() {
+  local manager=""
+  if command -v pipx >/dev/null 2>&1; then
+    manager=pipx
+  elif command -v uv >/dev/null 2>&1; then
+    manager=uv
+  else
+    echo "mixo: code-review-graph is not installed, and neither pipx nor uv is available." >&2
+    echo "      Install pipx or uv yourself, then retry; mixo never uses system/user pip." >&2
+    return 1
+  fi
+  echo "mixo: installing third-party package code-review-graph with $manager..." >&2
+  if [ "$manager" = pipx ]; then
+    pipx install code-review-graph || {
+      echo "mixo: code-review-graph installation failed; external package changes cannot be rolled back automatically." >&2
+      return 1
+    }
+  else
+    uv tool install code-review-graph || {
+      echo "mixo: code-review-graph installation failed; external package changes cannot be rolled back automatically." >&2
+      return 1
+    }
+  fi
+  crg_package_installed=1
+  hash -r
+  if ! resolve_crg_executable; then
+    echo "mixo: installed package could not be verified on PATH; external package changes cannot be rolled back automatically." >&2
+    return 1
+  fi
+}
+
+prepare_code_review_graph() {
+  local operation="$1" overlay_rc=1 prior_command="" selection=""
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "mixo: python3 is required to validate code-review-graph configuration." >&2
+    return 1
+  fi
+  validate_home_ownership || return 1
+  if overlay_crg_status; then
+    if [ -n "$crg_control" ]; then
+      echo "mixo: config.local.toml already defines [mcp_servers.code-review-graph]." >&2
+      echo "      Remove the --with/--without option or MIXO_CODE_REVIEW_GRAPH; that section is user-managed." >&2
+      return 2
+    fi
+    crg_enabled=0
+    echo "mixo: using user-managed code-review-graph MCP configuration from config.local.toml." >&2
+    return 0
+  else
+    overlay_rc=$?
+    [ "$overlay_rc" -ne 2 ] || return 1
+  fi
+
+  prior_command=$(existing_managed_crg_command 2>/dev/null) || prior_command=""
+  if [ -n "$crg_control" ]; then
+    selection=$crg_control
+  elif [ -n "$prior_command" ]; then
+    selection=1
+  elif [ "$operation" = install ] && [ -t 0 ] && [ -t 2 ]; then
+    printf 'mixo: Install and enable third-party code-review-graph MCP integration? [y/N] ' >&2
+    IFS= read -r selection || selection=""
+    case "$selection" in
+      y|Y|yes|YES|Yes) selection=1 ;;
+      *) selection=0 ;;
+    esac
+  else
+    selection=0
+    if [ "$operation" = install ]; then
+      echo "mixo: code-review-graph disabled (use install --with-code-review-graph to opt in)." >&2
+    fi
+  fi
+
+  if [ "$selection" = 0 ]; then
+    crg_enabled=0
+    crg_command=""
+    return 0
+  fi
+  crg_enabled=1
+  if [ -n "$prior_command" ]; then
+    crg_command=$prior_command
+    if [ ! -x "$crg_command" ] || ! "$crg_command" --version >/dev/null 2>&1; then
+      echo "mixo: warning — managed code-review-graph executable is unavailable: $crg_command" >&2
+      if [ "$crg_control" != 1 ]; then
+        echo "      Preserving its MCP registration; reinstall it before starting mixo." >&2
+        return 0
+      fi
+      echo "      Explicit enable requested; attempting to repair the managed executable." >&2
+      if command -v "$crg_command_name" >/dev/null 2>&1 && resolve_crg_executable; then
+        return 0
+      fi
+      if ! command -v codex >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1 \
+        || { ! command -v shasum >/dev/null 2>&1 && ! command -v sha256sum >/dev/null 2>&1; }; then
+        echo "mixo: required provisioning tools (codex, jq, and SHA-256 utility) must be available before installing code-review-graph." >&2
+        return 1
+      fi
+      install_crg_package || return 1
+    fi
+    return 0
+  fi
+  if command -v "$crg_command_name" >/dev/null 2>&1; then
+    resolve_crg_executable
+    return $?
+  fi
+  [ "$operation" = install ] || {
+    echo "mixo: warning — code-review-graph was requested outside install but is not available; registration was not enabled." >&2
+    return 1
+  }
+  if ! command -v codex >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1 \
+    || { ! command -v shasum >/dev/null 2>&1 && ! command -v sha256sum >/dev/null 2>&1; }; then
+    echo "mixo: required provisioning tools (codex, jq, and SHA-256 utility) must be available before installing code-review-graph." >&2
+    return 1
+  fi
+  install_crg_package
+}
+
+# Render staged config/hooks/auth artifacts. Top-level generated keys and the
+# local overlay MUST precede any [table] header to preserve TOML scope.
+# Preserves the exact nested [hooks.state."<hook-id>"] trust table only when the previously
 # trusted hooks.json content is byte-for-byte identical to the newly generated
 # hooks.json. If the hook command/matcher/path changed, provisioning must re-trust.
 sha256_file() {
@@ -147,27 +374,22 @@ sha256_file() {
 }
 
 write_config_files() {
-  local guard_cmd_json old_hooks_hash="" new_hooks_hash="" state=""
-  mkdir -p "$MIXO_HOME" || return 1
+  local output_dir="$1" guard_cmd_json prompt_json old_hooks_hash="" new_hooks_hash="" trust_state="" state_key=""
+  mkdir -p "$output_dir" || return 1
   guard_cmd_json=$(jq -Rn --arg command "$guard_cmd" '$command') || return 1
   if [ -f "$MIXO_HOME/hooks.json" ]; then
     old_hooks_hash=$(sha256_file "$MIXO_HOME/hooks.json") || return 1
   fi
+  prompt_json=$(render_prompt | jq -Rs '.') || return 1
+  printf '%s\n' "$managed_marker_content" >"$output_dir/.mixo-managed" || return 1
 
-  # auth: symlink to the real codex auth so re-auth stays in sync (never copy).
-  if [ -e "$HOME/.codex/auth.json" ]; then
-    ln -sfn "$HOME/.codex/auth.json" "$MIXO_HOME/auth.json" || return 1
-  else
-    echo "mixo: warning — ~/.codex/auth.json not found; run 'codex login' first." >&2
-  fi
-
-  # hooks.json: PreToolUse, matcher apply_patch|exec_command -> mixo guard.
-  cat >"$MIXO_HOME/hooks.json" <<JSON || return 1
+  # hooks.json: monitor patch, shell execution, and interactive shell input.
+  cat >"$output_dir/hooks.json" <<JSON || return 1
 {
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "apply_patch|exec_command",
+        "matcher": "apply_patch|exec_command|write_stdin",
         "hooks": [
           {
             "type": "command",
@@ -181,19 +403,30 @@ write_config_files() {
 JSON
 
   # config.toml: root orchestrator top-level keys first, then tables.
-  # Carry over an existing [hooks.state] block only if hooks.json did not change.
-  new_hooks_hash=$(sha256_file "$MIXO_HOME/hooks.json") || return 1
+  # Carry over the validated hook-id state table only if hooks.json did not change.
+  new_hooks_hash=$(sha256_file "$output_dir/hooks.json") || return 1
   if [ -f "$MIXO_HOME/config.toml" ] \
     && [ -n "$old_hooks_hash" ] \
-    && [ "$old_hooks_hash" = "$new_hooks_hash" ]; then
-    state=$(awk '/^\[hooks\.state/{p=1} p' "$MIXO_HOME/config.toml") || return 1
+    && [ "$old_hooks_hash" = "$new_hooks_hash" ] \
+    && trust_present; then
+    state_key=$(hook_state_key) || return 1
+    trust_state=$(extract_trust_table "$MIXO_HOME/config.toml" "$state_key") || trust_state=""
   fi
   {
-    printf 'developer_instructions = """\n'
-    render_prompt
-    printf '"""\n\n'
-    printf 'model_reasoning_effort = "xhigh"\n\n'
+    printf 'developer_instructions = %s\n\n' "$prompt_json"
+    printf 'model = "gpt-5.6-sol"\n'
+    printf 'model_reasoning_effort = "high"\n\n'
     printf 'default_permissions = "mixo-orchestrator"\n\n'
+    if [ -f "$local_overlay" ]; then
+      printf '# ---- user overlay (%s) ----\n' "$local_overlay"
+      cat "$local_overlay" || return 1
+      printf '\n'
+    fi
+    if [ "$crg_enabled" -eq 1 ]; then
+      printf '[mcp_servers.code-review-graph]\n'
+      printf 'command = %s\n' "$(jq -Rn --arg value "$crg_command" '$value')"
+      printf 'args = ["serve", "--auto-watch", "--tools", "%s"]\n\n' "$crg_tools"
+    fi
     # Permission profiles replace the old sandbox_mode/sandbox_workspace_write
     # settings; do not combine them. Subagents inherit the parent runtime
     # sandbox, so the root profile must allow workspace and .git writes.
@@ -250,30 +483,296 @@ JSON
     printf 'allow_local_binding = true\n\n'
     printf '[permissions.mixo-git.network.domains]\n'
     printf '"*" = "allow"\n\n'
-    # User overlay: machine-local customizations that survive re-provisioning.
-    # Provisioning never overwrites $local_overlay, it only appends it here. Edit
-    # that file (not config.toml) to add config — e.g. disabling a plugin:
-    #   [plugins."github@openai-curated"]
-    #   enabled = false
-    # Constraint: the overlay is spliced into the [table] region, so it must
-    # contain only [table] sections (or fully dotted keys), never bare top-level
-    # scalars (those would be scoped under the preceding table). Appended BEFORE
-    # [features]/[hooks.state] so the hooks.state carry-over awk stays clean.
-    if [ -f "$local_overlay" ]; then
-      printf '# ---- user overlay (%s) ----\n' "$local_overlay"
-      cat "$local_overlay" || return 1
-      printf '\n'
-    fi
     printf '[features]\nhooks = true\n'
-    # Must precede [hooks.state] so the carry-over awk below doesn't duplicate it.
-    if [ -n "$state" ]; then
-      printf '\n%s\n' "$state"
+    if [ -n "$trust_state" ]; then
+      printf '\n%s\n' "$trust_state"
     fi
-  } >"$MIXO_HOME/config.toml" || return 1
+  } >"$output_dir/config.toml" || return 1
+
+  if [ -e "$HOME/.codex/auth.json" ]; then
+    ln -s "$HOME/.codex/auth.json" "$output_dir/auth.json" || return 1
+  else
+    echo "mixo: warning — ~/.codex/auth.json not found; removing any stale mixo auth link. Run 'codex login' first." >&2
+  fi
 }
 
 trust_present() {
-  [ -f "$MIXO_HOME/config.toml" ] && grep -q '^\[hooks\.state' "$MIXO_HOME/config.toml"
+  local config=${1:-$MIXO_HOME/config.toml} hooks=${2:-$MIXO_HOME/hooks.json} state_key
+  [ -f "$config" ] && [ -f "$hooks" ] || return 1
+  state_key=$(hook_state_key) || return 1
+  jq -e --arg command "$guard_cmd" '
+    .hooks.PreToolUse == [{
+      matcher: "apply_patch|exec_command|write_stdin",
+      hooks: [{type: "command", command: $command}]
+    }]
+  ' "$hooks" >/dev/null 2>&1 || return 1
+  python3 - "$config" "$state_key" <<'PY' >/dev/null 2>&1
+import sys, tomllib
+with open(sys.argv[1], "rb") as source:
+    config = tomllib.load(source)
+assert isinstance(config.get("developer_instructions"), str) and config["developer_instructions"]
+assert config.get("default_permissions") == "mixo-orchestrator"
+assert config.get("features", {}).get("hooks") is True
+state = config.get("hooks", {}).get("state", {})
+entry = state.get(sys.argv[2])
+assert isinstance(entry, dict)
+trusted_hash = entry.get("trusted_hash")
+assert isinstance(trusted_hash, str) and trusted_hash.startswith("sha256:")
+PY
+}
+
+# Recognize markerless homes produced by older mixo releases. This is deliberately
+# stricter than launch health and is used only to establish ownership provenance:
+# it accepts the one historical hook matcher that predates write_stdin monitoring,
+# while requiring the rest of mixo's generated footprint to agree.
+legacy_mixo_home_recognized() {
+  local config="$MIXO_HOME/config.toml" hooks="$MIXO_HOME/hooks.json"
+  local agents_dir="$MIXO_HOME/agents" rules_dir="$MIXO_HOME/rules"
+  local rules="$rules_dir/git.rules" state_key
+  state_key=$(hook_state_key) || return 1
+
+  python3 - "$MIXO_HOME" "$config" "$hooks" "$agents_dir" "$rules_dir" \
+    "$rules" "$prompt_file" "$guard_cmd" "$state_key" <<'PY' >/dev/null 2>&1 || return 1
+import json
+import os
+import re
+import sys
+import tomllib
+
+(
+    home,
+    config_path,
+    hooks_path,
+    agents_dir,
+    rules_dir,
+    rules_path,
+    prompt_path,
+    guard_command,
+    state_key,
+) = sys.argv[1:]
+
+def regular(path):
+    return os.path.isfile(path) and not os.path.islink(path)
+
+assert os.path.isdir(home) and not os.path.islink(home)
+assert os.path.isdir(agents_dir) and not os.path.islink(agents_dir)
+assert os.path.isdir(rules_dir) and not os.path.islink(rules_dir)
+for path in (config_path, hooks_path, rules_path, prompt_path):
+    assert regular(path)
+
+with open(config_path, "rb") as source:
+    config = tomllib.load(source)
+with open(hooks_path, encoding="utf-8") as source:
+    hooks = json.load(source)
+with open(prompt_path, encoding="utf-8") as source:
+    source_prompt = source.read()
+
+instructions = config.get("developer_instructions")
+assert isinstance(instructions, str)
+sentinels = (
+    "Orchestrator mode (mixo)",
+    "PLAN-ONLY for code/config/source changes",
+    "`.mixo/plans/` to a worker sub-agent",
+)
+for sentinel in sentinels:
+    assert sentinel in source_prompt
+    assert sentinel in instructions
+
+assert config.get("default_permissions") == "mixo-orchestrator"
+assert config.get("features", {}).get("hooks") is True
+
+permissions = config.get("permissions", {})
+expected_profiles = {
+    "mixo-orchestrator": {
+        "filesystem": {
+            ":root": "read", ":tmpdir": "write", ":slash_tmp": "write",
+            ":workspace_roots": {
+                ".": "write", ".mixo": "write", ".git": "write", ".codex": "read",
+            },
+        },
+    },
+    "mixo-readonly": {
+        "filesystem": {
+            ":root": "read", ":tmpdir": "write", ":slash_tmp": "write",
+            ":workspace_roots": {".": "read", ".git": "read", ".codex": "read"},
+        },
+    },
+    "mixo-workspace": {
+        "filesystem": {
+            ":root": "read", ":tmpdir": "write", ":slash_tmp": "write",
+            ":workspace_roots": {".": "write", ".git": "read", ".codex": "read"},
+        },
+    },
+    "mixo-git": {
+        "filesystem": {
+            ":root": "read", ":tmpdir": "write", ":slash_tmp": "write",
+            ":workspace_roots": {".": "read", ".git": "write", ".codex": "read"},
+        },
+    },
+}
+for profile_name, expected in expected_profiles.items():
+    profile = permissions.get(profile_name)
+    assert isinstance(profile, dict)
+    filesystem = profile.get("filesystem")
+    assert isinstance(filesystem, dict)
+    for key, value in expected["filesystem"].items():
+        if isinstance(value, dict):
+            actual_roots = filesystem.get(key)
+            assert isinstance(actual_roots, dict)
+            for root, access in value.items():
+                assert actual_roots.get(root) == access
+        else:
+            assert filesystem.get(key) == value
+    network = profile.get("network")
+    assert isinstance(network, dict)
+    assert network.get("enabled") is True
+    assert network.get("allow_local_binding") is True
+    assert network.get("domains", {}).get("*") == "allow"
+
+state = config.get("hooks", {}).get("state", {})
+entry = state.get(state_key)
+assert isinstance(entry, dict)
+trusted_hash = entry.get("trusted_hash")
+assert isinstance(trusted_hash, str)
+assert re.fullmatch(r"sha256:[0-9a-fA-F]{64}", trusted_hash)
+
+pre_tool_use = hooks.get("hooks", {}).get("PreToolUse")
+assert isinstance(pre_tool_use, list) and len(pre_tool_use) == 1
+hook_group = pre_tool_use[0]
+assert set(hook_group) == {"matcher", "hooks"}
+assert hook_group["matcher"] in (
+    "apply_patch|exec_command",
+    "apply_patch|exec_command|write_stdin",
+)
+command_hooks = hook_group["hooks"]
+assert isinstance(command_hooks, list) and len(command_hooks) == 1
+assert command_hooks[0] == {"type": "command", "command": guard_command}
+assert set(hooks.get("hooks", {})) == {"PreToolUse"}
+
+expected_agents = {
+    "advisor": "mixo-readonly",
+    "code-investigator": "mixo-readonly",
+    "web-researcher": "mixo-readonly",
+    "implementer": "mixo-workspace",
+    "implementer-medium": "mixo-workspace",
+    "implementer-xhigh": "mixo-workspace",
+    "git-runner": "mixo-git",
+    "lightweight-runner": "mixo-readonly",
+}
+for name, permission in expected_agents.items():
+    path = os.path.join(agents_dir, name + ".toml")
+    assert regular(path)
+    with open(path, "rb") as source:
+        agent = tomllib.load(source)
+    assert agent.get("name") == name
+    assert agent.get("default_permissions") == permission
+
+with open(rules_path, encoding="utf-8") as source:
+    rules_text = source.read()
+rule_signatures = (
+    'pattern=["git", "push", "--force"], decision="forbidden"',
+    'pattern=["git", "reset", "--hard"], decision="forbidden"',
+    'pattern=["git", "branch", "-d"], decision="forbidden"',
+    'pattern=["git", "rebase"], decision="forbidden"',
+)
+for signature in rule_signatures:
+    assert signature in rules_text
+PY
+
+  # Let Codex's own execpolicy parser reject malformed rule syntax. The textual
+  # signatures above establish provenance; this call establishes parseability.
+  codex execpolicy check --pretty --rules "$rules" -- git status >/dev/null 2>&1
+}
+
+hook_state_key() {
+  local home_abs
+  home_abs=$(cd "$MIXO_HOME" && pwd -P) || return 1
+  printf '%s/hooks.json:pre_tool_use:0:0' "$home_abs"
+}
+
+extract_trust_table() {
+  local config="$1" state_key="$2" state_key_json header
+  state_key_json=$(jq -Rn --arg value "$state_key" '$value') || return 1
+  header="[hooks.state.$state_key_json]"
+  awk -v header="$header" '
+    $0 == header { found = 1 }
+    found && $0 != header && /^\[/ { exit }
+    found { print }
+    END { if (!found) exit 1 }
+  ' "$config"
+}
+
+canonical_path() {
+  python3 - "$1" <<'PY'
+import os, sys
+print(os.path.realpath(os.path.abspath(sys.argv[1])), end="")
+PY
+}
+
+marker_valid() {
+  local marker="$MIXO_HOME/.mixo-managed"
+  [ -f "$marker" ] && [ ! -L "$marker" ] || return 1
+  python3 - "$marker" "$managed_marker_content" <<'PY' >/dev/null 2>&1
+import sys
+with open(sys.argv[1], "rb") as source:
+    actual = source.read()
+expected = (sys.argv[2] + "\n").encode()
+assert actual == expected
+PY
+}
+
+home_is_empty_or_overlay_only() {
+  python3 - "$MIXO_HOME" <<'PY' >/dev/null 2>&1
+import os, sys
+entries = os.listdir(sys.argv[1])
+assert not entries or (
+    entries == ["config.local.toml"]
+    and os.path.isfile(os.path.join(sys.argv[1], "config.local.toml"))
+)
+PY
+}
+
+validate_home_ownership() {
+  local target_abs home_abs repo_abs cwd_abs codex_abs
+  target_abs=$(canonical_path "$MIXO_HOME") || return 1
+  home_abs=$(canonical_path "$HOME") || return 1
+  repo_abs=$(canonical_path "$repo") || return 1
+  cwd_abs=$(canonical_path "$PWD") || return 1
+  codex_abs=$(canonical_path "$HOME/.codex") || return 1
+  case "$target_abs" in
+    /|"$home_abs"|"$repo_abs"|"$cwd_abs"|"$codex_abs")
+      echo "mixo: refusing dangerous MIXO_HOME alias '$MIXO_HOME' ($target_abs)." >&2
+      return 1
+      ;;
+  esac
+
+  if [ ! -e "$MIXO_HOME" ] && [ ! -L "$MIXO_HOME" ]; then
+    return 0
+  fi
+  if [ ! -d "$MIXO_HOME" ]; then
+    echo "mixo: refusing MIXO_HOME because it is not a directory: $MIXO_HOME" >&2
+    return 1
+  fi
+  if [ -e "$MIXO_HOME/.mixo-managed" ] || [ -L "$MIXO_HOME/.mixo-managed" ]; then
+    if marker_valid; then
+      return 0
+    fi
+    echo "mixo: refusing MIXO_HOME with an invalid .mixo-managed marker: $MIXO_HOME" >&2
+    return 1
+  fi
+  if home_is_empty_or_overlay_only; then
+    return 0
+  fi
+  if trust_present; then
+    echo "mixo: adopting healthy legacy mixo home at $MIXO_HOME." >&2
+    return 0
+  fi
+  if legacy_mixo_home_recognized; then
+    echo "mixo: adopting recognized legacy mixo home at $MIXO_HOME; legacy hooks will be refreshed." >&2
+    return 0
+  fi
+  echo "mixo: refusing non-empty unowned MIXO_HOME: $MIXO_HOME" >&2
+  return 1
 }
 
 # Provision the typed agent fleet under $MIXO_HOME/agents/*.toml from source
@@ -281,7 +780,11 @@ trust_present() {
 # spawn_agent(agent_type="<name>"). Source-edit limits are enforced by the
 # apply_patch guard and role rules; git-runner may write .git metadata.
 write_agent_files() {
-  mkdir -p "$MIXO_HOME/agents" || return 1
+  local output_dir="$1"
+  mkdir -p "$output_dir/agents" || return 1
+  if [ -d "$MIXO_HOME/agents" ]; then
+    cp -R "$MIXO_HOME/agents/." "$output_dir/agents/" || return 1
+  fi
 
   local agents="implementer implementer-medium implementer-xhigh code-investigator web-researcher git-runner lightweight-runner advisor"
   local name src
@@ -293,22 +796,103 @@ write_agent_files() {
     fi
   done
   for name in $agents; do
-    cp "$agent_src_dir/$name.toml" "$MIXO_HOME/agents/$name.toml" || return 1
+    cp "$agent_src_dir/$name.toml" "$output_dir/agents/$name.toml" || return 1
   done
 }
 
 write_rule_files() {
-  mkdir -p "$MIXO_HOME/rules" || return 1
+  local output_dir="$1"
+  mkdir -p "$output_dir/rules" || return 1
+  if [ -d "$MIXO_HOME/rules" ]; then
+    cp -R "$MIXO_HOME/rules/." "$output_dir/rules/" || return 1
+  fi
   if [ ! -f "$rules_src" ]; then
     echo "mixo: rules source missing: $rules_src" >&2
     return 1
   fi
-  cp "$rules_src" "$MIXO_HOME/rules/git.rules" || return 1
+  cp "$rules_src" "$output_dir/rules/git.rules" || return 1
+}
+
+validate_staged_home() {
+  local stage="$1"
+  if ! python3 - "$stage/.mixo-managed" "$managed_marker_content" <<'PY' >/dev/null 2>&1
+import sys
+with open(sys.argv[1], "rb") as source:
+    actual = source.read()
+assert actual == (sys.argv[2] + "\n").encode()
+PY
+  then
+    echo "mixo: generated ownership marker is invalid." >&2
+    return 1
+  fi
+  jq -e . "$stage/hooks.json" >/dev/null || {
+    echo "mixo: generated hooks.json is invalid JSON." >&2
+    return 1
+  }
+  python3 - "$stage/config.toml" "$stage/agents" <<'PY' || return 1
+import glob, os, sys, tomllib
+paths = [sys.argv[1], *glob.glob(os.path.join(sys.argv[2], "*.toml"))]
+if len(paths) < 2:
+    raise SystemExit("no staged agent TOMLs found")
+for path in paths:
+    with open(path, "rb") as source:
+        tomllib.load(source)
+PY
+  codex execpolicy check --pretty --rules "$stage/rules/git.rules" -- git status >/dev/null || {
+    echo "mixo: generated execpolicy rules failed validation." >&2
+    return 1
+  }
+}
+
+rollback_managed() {
+  local rollback="$1" name
+  if [ "${MIXO_TEST_FAIL_ROLLBACK:-0}" -ne 0 ]; then
+    echo "mixo: simulated rollback failure." >&2
+    return 1
+  fi
+  for name in $managed_artifacts; do
+    if [ -e "$rollback/$name" ] || [ -L "$rollback/$name" ]; then
+      rm -rf "${MIXO_HOME:?}/$name" || return 1
+      mv "$rollback/$name" "$MIXO_HOME/$name" || return 1
+    elif [ -f "$rollback/.absent.$name" ]; then
+      rm -rf "${MIXO_HOME:?}/$name" || return 1
+    fi
+  done
+}
+
+promote_staged_home() {
+  local stage="$1" rollback="$2" name promoted=0
+  # First capture every prior managed artifact. Absence markers let rollback
+  # distinguish an artifact that was originally absent from one not yet moved.
+  for name in $managed_artifacts; do
+    if [ -e "$MIXO_HOME/$name" ] || [ -L "$MIXO_HOME/$name" ]; then
+      mv "$MIXO_HOME/$name" "$rollback/$name" || return 1
+    else
+      touch "$rollback/.absent.$name" || return 1
+    fi
+  done
+  for name in $managed_artifacts; do
+    if [ -e "$stage/$name" ] || [ -L "$stage/$name" ]; then
+      mv "$stage/$name" "$MIXO_HOME/$name" || return 1
+    fi
+    promoted=$((promoted + 1))
+    if [ "${MIXO_TEST_FAIL_PROMOTION_AFTER:-0}" -eq "$promoted" ]; then
+      echo "mixo: simulated promotion failure after $name." >&2
+      return 1
+    fi
+  done
 }
 
 # ---- provisioning: config/files + one-time hook trust ------------------------
 
 provision_home() {
+  local stage="" rollback="" needs_trust=1
+  case "$MIXO_HOME" in
+    ""|/)
+      echo "mixo: refusing unsafe MIXO_HOME '$MIXO_HOME'." >&2
+      return 1
+      ;;
+  esac
   if [ ! -f "$prompt_file" ]; then
     echo "mixo: orchestrator prompt not found at $prompt_file" >&2
     return 1
@@ -322,37 +906,63 @@ provision_home() {
     echo "      macOS: brew install jq" >&2
     return 1
   fi
-
-  if ! write_config_files; then
-    echo "mixo: provisioning failed while writing config/hooks/auth in $MIXO_HOME." >&2
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "mixo: python3 is required to validate generated TOML." >&2
     return 1
   fi
-  echo "mixo: provisioned $MIXO_HOME (config.toml, hooks.json, auth.json)" >&2
+  validate_home_ownership || return 1
+
+  mkdir -p "$MIXO_HOME" || return 1
+  stage=$(mktemp -d "$MIXO_HOME/.provision.XXXXXX") || return 1
+  rollback=$(mktemp -d "$MIXO_HOME/.rollback.XXXXXX") || { rm -rf "$stage"; return 1; }
+
+  if ! write_config_files "$stage" \
+    || ! write_agent_files "$stage" \
+    || ! write_rule_files "$stage" \
+    || ! validate_staged_home "$stage"; then
+    echo "mixo: provisioning generation/validation failed; previous managed state was preserved." >&2
+    rm -rf "$stage" "$rollback"
+    return 1
+  fi
+  trust_present "$stage/config.toml" "$stage/hooks.json" && needs_trust=0
+
+  if ! promote_staged_home "$stage" "$rollback"; then
+    echo "mixo: provisioning promotion failed; attempting to restore previous managed state." >&2
+    if rollback_managed "$rollback"; then
+      echo "mixo: previous managed state was restored." >&2
+      rm -rf "$stage" "$rollback"
+    else
+      echo "mixo: ERROR — rollback restoration failed; recovery data was preserved." >&2
+      echo "mixo: inspect live state at $MIXO_HOME, rollback at $rollback, and staging at $stage." >&2
+    fi
+    return 1
+  fi
+
+  if [ "$needs_trust" -eq 0 ]; then
+    echo "mixo: hook trust remains valid — skipping the one-time trust step." >&2
+  else
+    echo "mixo: performing one-time hook-trust (drives the codex TUI once)..." >&2
+    if ! trust_hook || ! trust_present; then
+      echo "mixo: hook-trust FAILED; restoring previous managed state." >&2
+      if rollback_managed "$rollback"; then
+        echo "mixo: previous managed state was restored." >&2
+        rm -rf "$stage" "$rollback"
+      else
+        echo "mixo: ERROR — rollback restoration failed; recovery data was preserved." >&2
+        echo "mixo: inspect live state at $MIXO_HOME, rollback at $rollback, and staging at $stage." >&2
+      fi
+      return 1
+    fi
+    echo "mixo: hook trust persisted." >&2
+  fi
+
+  rm -rf "$stage" "$rollback"
+  echo "mixo: provisioned validated config, hooks, auth, agents, and rules in $MIXO_HOME" >&2
   if [ -f "$local_overlay" ]; then
     echo "mixo: merged user overlay $local_overlay into config.toml" >&2
   else
     echo "mixo: NOTE — config.toml is regenerated on every provisioning run; put persistent custom" >&2
-    echo "      config in $local_overlay (created on demand; appended verbatim, never overwritten)." >&2
-  fi
-
-  if ! write_agent_files; then
-    echo "mixo: provisioning failed while writing agent TOMLs in $MIXO_HOME/agents." >&2
-    return 1
-  fi
-  echo "mixo: provisioned $MIXO_HOME/agents (implementer, implementer-medium, implementer-xhigh, code-investigator, web-researcher, git-runner, lightweight-runner, advisor)" >&2
-
-  if ! write_rule_files; then
-    echo "mixo: provisioning failed while writing rules in $MIXO_HOME/rules." >&2
-    return 1
-  fi
-  echo "mixo: provisioned $MIXO_HOME/rules/git.rules (destructive git operations forbidden)" >&2
-
-  if trust_present; then
-    echo "mixo: hook trust already present — skipping the one-time trust step." >&2
-  else
-    echo "mixo: performing one-time hook-trust (drives the codex TUI once)..." >&2
-    trust_hook || { echo "mixo: hook-trust FAILED — guard will be skipped until trust is persisted." >&2; return 1; }
-    echo "mixo: hook trust persisted." >&2
+    echo "      config in $local_overlay (created on demand and validated before promotion)." >&2
   fi
 
   echo >&2
@@ -363,10 +973,11 @@ provision_home() {
 
 cmd_setup() {
   echo "mixo: 'setup' is deprecated; use 'mixo install' to install or refresh provisioning." >&2
+  prepare_code_review_graph setup || return $?
   provision_home
 }
 
-# Drive the codex TUI once to persist [hooks.state] trust into $MIXO_HOME's
+# Drive the codex TUI once to persist nested [hooks.state."<hook-id>"] trust into $MIXO_HOME's
 # config.toml. Codex separates hook ENABLEMENT (features.hooks=true) from hook
 # TRUST (a per-hooks.json trusted_hash, written only after an interactive
 # "Trust all"); --dangerously-bypass-hook-trust does NOT persist it. We use a
@@ -455,43 +1066,78 @@ usage() {
 mixo — launch OpenAI Codex CLI as a plan-only orchestrator.
 Source/code edits are delegated to worker sub-agents; root may write .mixo plans
 and docs-format files (.md/.mdx/.rst/.adoc) directly.
-Destructive git operations are fail-closed by provisioned execpolicy rules.
+Common destructive git forms are denied by the guard and direct-argv execpolicy.
 
 Usage:
   mixo [--orch MODEL] [--advisor codex|claude]
-                              plan-only orchestrator (effort xhigh, guard active)
-  mixo install | uninstall | update
+                              plan-only orchestrator (GPT-5.6 Sol/high, guard active)
+  mixo install [--with-code-review-graph | --without-code-review-graph]
+  mixo uninstall | update
   mixo --help | -h
 
 The orchestrator runs unattended (never prompts for approval). Subagents inherit
-the parent sandbox; source-edit limits are enforced by the apply_patch guard,
-role rules, and git execpolicy for destructive git operations.
+the parent sandbox; workflow source-edit limits use the hook guard and role
+instructions. This is not a hostile-input sandbox or a complete shell parser.
 
 Commands:
-  install     symlink mixo into ~/.local/bin (existing real file backed up under
-              ~/.mixo/backups/mixo), then provision $MIXO_HOME
-  uninstall   remove the symlink, restore backup ($MIXO_HOME is left in place)
+  install     provision $MIXO_HOME, then symlink mixo into ~/.local/bin
+              (an unmanaged occupant is backed up once, never overwritten)
+              interactively offers optional third-party code-review-graph
+  uninstall   remove the managed symlink and restore backup; preserve conflicts
+              and return nonzero ($MIXO_HOME is left in place)
   update      git pull the repo, then refresh $MIXO_HOME provisioning
 
 Options:
-  --orch MODEL   codex model override (passed to codex -m). Default model:
-                 codex's own. Orchestrator effort default: xhigh.
+  --with-code-review-graph
+                 enable/install and register the optional query-only MCP server
+  --without-code-review-graph
+                 omit mixo's generated MCP registration (does not uninstall it)
+  --orch MODEL   model-only override (passed to codex -m). Default model:
+                 gpt-5.6-sol. Orchestrator effort remains high.
   --advisor BACKEND
                  advisor backend: codex (default built-in advisor subagent,
-                 effort xhigh) or claude (external Claude helper; model
+                 gpt-5.6-sol, effort xhigh) or claude (external Claude helper; model
                  default: opus). Can also be set with MIXO_ADVISOR_BACKEND.
 
 Any other arguments are passed through to codex.
 
 $MIXO_HOME defaults to ~/.mixo/home; mixo never writes into ~/.codex.
+For install automation, MIXO_CODE_REVIEW_GRAPH=1|0 is used unless a CLI option
+is present. Invalid values and conflicting CLI options exit 2.
 EOF
 }
 
 # ---- arg parsing ------------------------------------------------------------
 
+parse_crg_controls() {
+  local cli=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --with-code-review-graph)
+        [ -z "$cli" ] || { echo "mixo: conflicting code-review-graph install options." >&2; return 2; }
+        cli=1 ;;
+      --without-code-review-graph)
+        [ -z "$cli" ] || { echo "mixo: conflicting code-review-graph install options." >&2; return 2; }
+        cli=0 ;;
+      *) echo "mixo: unknown install option '$1'." >&2; return 2 ;;
+    esac
+    shift
+  done
+  if [ -z "$cli" ] && [ -n "${MIXO_CODE_REVIEW_GRAPH:-}" ]; then
+    case "$MIXO_CODE_REVIEW_GRAPH" in
+      0|1) ;;
+      *) echo "mixo: invalid MIXO_CODE_REVIEW_GRAPH '$MIXO_CODE_REVIEW_GRAPH' (expected 1 or 0)." >&2; return 2 ;;
+    esac
+  fi
+  crg_control=${cli:-${MIXO_CODE_REVIEW_GRAPH:-}}
+}
+
 case "${1:-}" in
-  install)   cmd_install;   exit $? ;;
-  uninstall) cmd_uninstall; exit 0 ;;
+  install)
+    shift
+    parse_crg_controls "$@" || exit $?
+    cmd_install; exit $? ;;
+  uninstall) cmd_uninstall; exit $? ;;
   update)    cmd_update;    exit $? ;;
   setup)     cmd_setup;     exit $? ;;
   -h|--help) usage; exit 0 ;;

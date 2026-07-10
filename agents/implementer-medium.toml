@@ -1,7 +1,7 @@
 # mixo implementer-medium - write-capable worker for simple scoped implementation.
 name = "implementer-medium"
 description = "Implementation specialist for medium-effort, clearly scoped code writing/modification work. Use only for mechanical/simple changes with existing patterns, small related file sets, and clear fast verification. Receives a precise spec from the root, implements it, verifies build/tests, and reports a concise change summary."
-model = "gpt-5.5"
+model = "gpt-5.6-terra"
 model_reasoning_effort = "medium"
 default_permissions = "mixo-workspace"
 developer_instructions = """

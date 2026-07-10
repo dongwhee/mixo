@@ -3,7 +3,7 @@
 # xhigh-compatible as a fail-safe alias for older prompts/user habits.
 name = "implementer"
 description = "Legacy compatibility implementation specialist. Prefer implementer-medium for fully eligible simple changes or implementer-xhigh as the fail-safe default; this role remains xhigh-compatible for older routing. Receives a clear spec from the root, implements it, verifies build/tests, and reports a concise change summary."
-model = "gpt-5.5"
+model = "gpt-5.6-sol"
 model_reasoning_effort = "xhigh"
 default_permissions = "mixo-workspace"
 developer_instructions = """

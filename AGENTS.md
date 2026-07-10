@@ -19,7 +19,7 @@ tests/test_execpolicy.sh
 codex execpolicy check --pretty --rules rules/git.rules -- git reset --hard
 ```
 
-`shellcheck` catches shell portability and quoting issues. `bash -n` validates shell syntax. `./bin/mixo --help` verifies basic launcher parsing. The shell tests cover provisioning command behavior, guard routing, advisor backend selection, and execpolicy variants. The `codex execpolicy check` example confirms destructive Git operations remain forbidden. `./bin/mixo install` links the launcher and provisions generated Codex config under `$MIXO_HOME` (default `~/.mixo/home`); `./bin/mixo update` pulls the repo and refreshes provisioning.
+`shellcheck` catches shell portability and quoting issues. `bash -n` validates shell syntax. `./bin/mixo --help` verifies basic launcher parsing. The shell tests cover transactional provisioning and uninstall conflicts, guard routing (including `write_stdin`), advisor backend/session selection, and execpolicy variants. The `codex execpolicy check` example confirms a direct destructive Git argv remains forbidden. `./bin/mixo install` provisions generated Codex config under `$MIXO_HOME` (default `~/.mixo/home`) before linking the launcher; `./bin/mixo update` pulls the repo and refreshes provisioning.
 
 ## Coding Style & Naming Conventions
 
@@ -35,4 +35,4 @@ Use short, imperative commit subjects such as `Harden guard path parsing` or `Ad
 
 ## Security & Configuration Tips
 
-Do not commit generated `$MIXO_HOME` contents or credentials. `mixo` symlinks `auth.json` from the user’s real Codex home; treat auth paths and hook-trust state as local machine data. `jq` is required for guard payload parsing. Keep destructive Git protections fail-closed in `rules/git.rules` and `scripts/guard.sh`.
+Do not commit generated `$MIXO_HOME` contents or credentials. `mixo` symlinks `auth.json` from the user’s real Codex home; treat auth paths, transcripts, and hook-trust state as local machine data. `jq` is required for hook/transcript JSON parsing and `python3` for TOML/trust validation. Keep malformed monitored payloads and unknown roles fail-closed. The shell/Git guard is a workflow guardrail, not a hostile-input sandbox or complete shell parser; `rules/git.rules` supplies a separate direct-argv defense.

@@ -1,4 +1,7 @@
 # Fail-closed guardrails for unattended mixo git metadata management.
+# These rules cover direct argv forms that execpolicy can express. The hook in
+# scripts/guard.sh additionally normalizes absolute Git paths, global options,
+# option placement, and simple shell command segments.
 # Match examples for validation:
 #   codex execpolicy check --pretty --rules rules/git.rules -- git reset --hard
 #   codex execpolicy check --pretty --rules rules/git.rules -- git push --force origin main
@@ -13,11 +16,21 @@ prefix_rule(pattern=["git", "push", "origin", "main", "--force"], decision="forb
 prefix_rule(pattern=["git", "push", "origin", "main", "--force-with-lease"], decision="forbidden", justification="blocks force-push rewrites", match=[["git", "push", "origin", "main", "--force-with-lease"]])
 prefix_rule(pattern=["git", "push", "origin", "main", "-f"], decision="forbidden", justification="blocks force-push rewrites", match=[["git", "push", "origin", "main", "-f"]])
 prefix_rule(pattern=["git", "push", "origin", "--delete"], decision="forbidden", justification="blocks remote branch deletion", match=[["git", "push", "origin", "--delete", "feature"]])
+prefix_rule(pattern=["git", "push", "-d"], decision="forbidden", justification="blocks remote ref deletion", match=[["git", "push", "-d", "origin", "feature"]])
+prefix_rule(pattern=["git", "push", "--delete"], decision="forbidden", justification="blocks remote ref deletion", match=[["git", "push", "--delete", "origin", "feature"]])
+prefix_rule(pattern=["git", "push", "--mirror"], decision="forbidden", justification="blocks destructive mirrored pushes", match=[["git", "push", "--mirror", "origin"]])
+prefix_rule(pattern=["git", "push", "--prune"], decision="forbidden", justification="blocks remote ref pruning", match=[["git", "push", "--prune", "origin"]])
 prefix_rule(pattern=["git", "reset", "--hard"], decision="forbidden", justification="blocks destructive worktree resets", match=[["git", "reset", "--hard"]])
+prefix_rule(pattern=["git", "restore"], decision="forbidden", justification="blocks worktree or index restoration", match=[["git", "restore", "."]])
+prefix_rule(pattern=["git", "clean"], decision="forbidden", justification="blocks removal of untracked files", match=[["git", "clean", "-fd"]])
 prefix_rule(pattern=["git", "branch", "-d"], decision="forbidden", justification="blocks branch deletion", match=[["git", "branch", "-d", "feature"]])
 prefix_rule(pattern=["git", "branch", "-D"], decision="forbidden", justification="blocks forced branch deletion", match=[["git", "branch", "-D", "feature"]])
 prefix_rule(pattern=["git", "branch", "--delete", "--force"], decision="forbidden", justification="blocks forced branch deletion", match=[["git", "branch", "--delete", "--force", "feature"]])
+prefix_rule(pattern=["git", "branch", "-M"], decision="forbidden", justification="blocks forced branch renames", match=[["git", "branch", "-M", "old", "new"]])
+prefix_rule(pattern=["git", "branch", "-C"], decision="forbidden", justification="blocks forced branch copies", match=[["git", "branch", "-C", "old", "new"]])
 prefix_rule(pattern=["git", "tag", "-d"], decision="forbidden", justification="blocks tag deletion", match=[["git", "tag", "-d", "v1.0.0"]])
 prefix_rule(pattern=["git", "tag", "--delete"], decision="forbidden", justification="blocks tag deletion", match=[["git", "tag", "--delete", "v1.0.0"]])
 prefix_rule(pattern=["git", "rebase"], decision="forbidden", justification="blocks history rewrites", match=[["git", "rebase", "main"]])
 prefix_rule(pattern=["git", "filter-branch"], decision="forbidden", justification="blocks history rewrites", match=[["git", "filter-branch"]])
+prefix_rule(pattern=["git", "update-ref", "-d"], decision="forbidden", justification="blocks direct ref deletion", match=[["git", "update-ref", "-d", "refs/heads/feature"]])
+prefix_rule(pattern=["git", "update-ref", "--delete"], decision="forbidden", justification="blocks direct ref deletion", match=[["git", "update-ref", "--delete", "refs/heads/feature"]])
