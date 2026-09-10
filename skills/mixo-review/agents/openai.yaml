@@ -1,0 +1,6 @@
+interface:
+  display_name: "Mixo Review"
+  short_description: "Review current work with Astra"
+  default_prompt: "Use $mixo-review to review the current work."
+policy:
+  allow_implicit_invocation: false

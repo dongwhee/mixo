@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 #
-# guard.sh — PreToolUse hook for mixo's plan-only orchestrator on the
-# OpenAI Codex CLI.
+# guard.sh — mode-aware PreToolUse hook for mixo on the OpenAI Codex CLI.
 #
 # Blocks source/config edits by the MAIN/ROOT orchestrator agent while allowing
 # explicit docs-format extension exemptions and write-capable SUBAGENTS
@@ -61,6 +60,14 @@ input=$(cat)
 # by some Codex runtimes; named read-only and unknown roles are intentionally
 # absent and therefore cannot edit.
 WRITE_CAPABLE_ROLES="default worker implementer implementer-medium implementer-xhigh"
+
+MIXO_MODE=${MIXO_MODE:-lean}
+case "$MIXO_MODE" in
+  lean|orchestrate) ;;
+  *)
+    echo "mixo: guard received invalid MIXO_MODE '$MIXO_MODE'; denying the tool call (fail closed)." >&2
+    exit 2 ;;
+esac
 
 if ! command -v jq >/dev/null 2>&1; then
   echo "mixo: guard cannot validate the hook payload because jq is not installed; denying the tool call (fail closed)." >&2
@@ -153,6 +160,10 @@ handle_apply_patch() {
     fi
     echo "mixo: agent_type '${agent_type:-<missing>}' is not an explicitly write-capable role — apply_patch denied. Route edits to worker, implementer, implementer-medium, or implementer-xhigh." >&2
     exit 2
+  fi
+
+  if [ "$MIXO_MODE" = "lean" ]; then
+    exit 0
   fi
 
   # Root orchestrator: allow only if EVERY target path in the patch is exempt.
@@ -320,7 +331,8 @@ handle_exec_command() {
 
   # Source-edit control for root and non-write-capable roles. Write-capable workers
   # can still run build/test commands that create ordinary tool artifacts.
-  if [ -z "$agent_id" ] || ! is_write_capable_role "$agent_type"; then
+  if { [ -n "$agent_id" ] && ! is_write_capable_role "$agent_type"; } \
+    || { [ -z "$agent_id" ] && [ "$MIXO_MODE" = "orchestrate" ]; }; then
     if [ -z "$agent_id" ] && is_plan_mkdir_exception "$shell_cmd"; then
       exit 0
     fi
@@ -336,7 +348,8 @@ handle_exec_command() {
 handle_write_stdin() {
   local chars_are_safe
 
-  if [ -n "$agent_id" ] && is_write_capable_role "$agent_type"; then
+  if { [ -z "$agent_id" ] && [ "$MIXO_MODE" = "lean" ]; } \
+    || { [ -n "$agent_id" ] && is_write_capable_role "$agent_type"; }; then
     exit 0
   fi
 

@@ -79,22 +79,29 @@ assert_provisioned() {
     printf 'not ok - %s ownership marker is missing or invalid\n' "$label" >&2
     exit 1
   fi
+  if ! cmp -s "$mixo_home/AGENTS.md" "$repo/prompts/global-agents.md" \
+    || ! grep -Fq 'run one safe, targeted negative control' "$mixo_home/AGENTS.md"; then
+    printf 'not ok - %s global AGENTS.md is missing or invalid\n' "$label" >&2
+    exit 1
+  fi
   if ! python3 - "$mixo_home/config.toml" "$mixo_home" <<'PY'
 import os, sys, tomllib
 with open(sys.argv[1], "rb") as source:
     config = tomllib.load(source)
 assert config["model"] == "gpt-5.6-sol"
-assert config["model_reasoning_effort"] == "high"
+assert config["model_reasoning_effort"] == "medium"
 prompt = config["developer_instructions"]
-for role in ("advisor", "implementer-medium", "implementer-xhigh"):
-    assert f'spawn_agent(agent_type="{role}")' in prompt
+assert "Lean mode (mixo)" in prompt
+assert "Handle routine investigation, implementation, and verification yourself" in prompt
+for role in ("advisor", "code-investigator", "implementer-medium", "implementer-xhigh"):
+    assert f'`{role}`' in prompt
 hook_id = f'{os.path.realpath(sys.argv[2])}/hooks.json:pre_tool_use:0:0'
 entry = config["hooks"]["state"][hook_id]
 assert entry["trusted_hash"].startswith("sha256:")
 
 expected_agents = {
-    "advisor": ("gpt-5.6-sol", "xhigh"),
-    "code-investigator": ("gpt-5.6-terra", "medium"),
+    "advisor": ("gpt-6-astra", "high"),
+    "code-investigator": ("gpt-5.6-luna", "low"),
     "web-researcher": ("gpt-5.6-terra", "medium"),
     "implementer-medium": ("gpt-5.6-terra", "medium"),
     "implementer-xhigh": ("gpt-5.6-sol", "xhigh"),
@@ -139,6 +146,18 @@ PY
     printf 'not ok - %s did not copy implementer-xhigh agent TOML\n' "$label" >&2
     exit 1
   fi
+  for skill in mixo-advisor mixo-review; do
+    if [ ! -f "$mixo_home/skills/$skill/SKILL.md" ] \
+      || [ ! -f "$mixo_home/skills/$skill/agents/openai.yaml" ]; then
+      printf 'not ok - %s did not provision %s skill\n' "$label" "$skill" >&2
+      exit 1
+    fi
+    if ! grep -q '^  allow_implicit_invocation: false$' \
+      "$mixo_home/skills/$skill/agents/openai.yaml"; then
+      printf 'not ok - %s did not keep %s explicit-only\n' "$label" "$skill" >&2
+      exit 1
+    fi
+  done
   if [ ! -f "$mixo_home/rules/git.rules" ]; then
     printf 'not ok - %s did not copy git rules\n' "$label" >&2
     exit 1
@@ -217,7 +236,7 @@ if [ "$(readlink "$install_home/.local/bin/mixo")" != "$repo/bin/mixo" ]; then
   printf 'not ok - install launcher symlink target is wrong\n' >&2
   exit 1
 fi
-printf 'ok - install provisions config, auth, agents, rules, and launcher symlink\n'
+printf 'ok - install provisions config, auth, AGENTS.md, agents, skills, rules, and launcher symlink\n'
 
 if grep -q '^\[mcp_servers\.code-review-graph\]$' "$install_mixo_home/config.toml" \
   || ! grep -q 'use install --with-code-review-graph to opt in' "$install_out"; then
@@ -691,9 +710,9 @@ with open(sys.argv[1], "rb") as source:
     config = tomllib.load(source)
 assert config["custom"]["option"] == "top-level"
 assert "permissions" not in config["custom"]
-assert "printf '%s\\n'" in config["developer_instructions"]
+assert "Lean mode (mixo)" in config["developer_instructions"]
 PY
-printf 'ok - overlay is validated atomically at top-level and prompt backslashes survive TOML rendering\n'
+printf 'ok - overlay is validated atomically at top-level and lean prompt survives TOML rendering\n'
 
 unowned_home="$tmp/unowned-home"
 unowned_mixo_home="$tmp/unowned-mixo-home"
@@ -911,18 +930,42 @@ cleanup_mixo_home="$tmp/cleanup-mixo-home"
 make_home "$cleanup_home"
 run_mixo "$cleanup_home" "$cleanup_mixo_home" install >/dev/null 2>&1
 printf 'model = "user-extra"\n' >"$cleanup_mixo_home/agents/user-extra.toml"
+mkdir -p "$cleanup_mixo_home/skills/user-extra"
+printf '%s\n' 'user skill bytes' >"$cleanup_mixo_home/skills/user-extra/SKILL.md"
 printf 'prefix_rule(pattern=["user-extra"], decision="allow")\n' >"$cleanup_mixo_home/rules/user-extra.rules"
 printf 'model = "stale-managed"\n' >"$cleanup_mixo_home/agents/advisor.toml"
+printf '%s\n%s\n' '<!-- mixo-managed-global-agents-v1 -->' 'stale managed guidance' \
+  >"$cleanup_mixo_home/AGENTS.md"
 rm "$cleanup_home/.codex/auth.json"
 run_mixo "$cleanup_home" "$cleanup_mixo_home" setup >/dev/null 2>&1
 if [ ! -f "$cleanup_mixo_home/agents/user-extra.toml" ] \
+  || [ ! -f "$cleanup_mixo_home/skills/user-extra/SKILL.md" ] \
   || [ ! -f "$cleanup_mixo_home/rules/user-extra.rules" ] \
+  || ! cmp -s "$repo/prompts/global-agents.md" "$cleanup_mixo_home/AGENTS.md" \
   || ! cmp -s "$repo/agents/advisor.toml" "$cleanup_mixo_home/agents/advisor.toml" \
   || [ -e "$cleanup_mixo_home/auth.json" ] || [ -L "$cleanup_mixo_home/auth.json" ]; then
   printf 'not ok - reprovision did not converge managed files while preserving extras and removing stale auth\n' >&2
   exit 1
 fi
-printf 'ok - reprovision converges managed files, preserves extras, and removes stale auth links\n'
+printf 'ok - reprovision converges managed files, preserves agent/skill extras, and removes stale auth links\n'
+
+agents_conflict_home="$tmp/agents-conflict-home"
+agents_conflict_mixo_home="$tmp/agents-conflict-mixo-home"
+make_home "$agents_conflict_home"
+run_mixo "$agents_conflict_home" "$agents_conflict_mixo_home" install >/dev/null 2>&1
+printf 'user-owned global guidance\n' >"$agents_conflict_mixo_home/AGENTS.md"
+cp "$agents_conflict_mixo_home/config.toml" "$tmp/agents-conflict-config.before"
+set +e
+run_mixo "$agents_conflict_home" "$agents_conflict_mixo_home" setup >/dev/null 2>&1
+agents_conflict_rc=$?
+set -e
+if [ "$agents_conflict_rc" -eq 0 ] \
+  || [ "$(cat "$agents_conflict_mixo_home/AGENTS.md")" != "user-owned global guidance" ] \
+  || ! cmp -s "$tmp/agents-conflict-config.before" "$agents_conflict_mixo_home/config.toml"; then
+  printf 'not ok - unmanaged global AGENTS.md was not preserved and refused\n' >&2
+  exit 1
+fi
+printf 'ok - unmanaged global AGENTS.md is preserved and refused\n'
 
 carry_home="$tmp/carry-home"
 carry_mixo_home="$tmp/carry-mixo-home"
@@ -1019,7 +1062,7 @@ if [ "$first_fail_rc" -eq 0 ]; then
   printf 'not ok - first-install trust failure unexpectedly succeeded\n' >&2
   exit 1
 fi
-for managed in .mixo-managed config.toml hooks.json auth.json agents rules; do
+for managed in .mixo-managed config.toml hooks.json auth.json AGENTS.md agents skills rules; do
   if [ -e "$first_fail_mixo_home/$managed" ] || [ -L "$first_fail_mixo_home/$managed" ]; then
     printf 'not ok - first-install trust failure left partial managed artifact %s\n' "$managed" >&2
     exit 1
@@ -1087,11 +1130,11 @@ fi
 printf 'ok - help does not list setup as a public command\n'
 
 launch_log="$tmp/launch.args"
-LAUNCH_LOG="$launch_log" run_mixo "$install_home" "$install_mixo_home" --orch override-model >/dev/null 2>&1
+LAUNCH_LOG="$launch_log" run_mixo "$install_home" "$install_mixo_home" --model override-model --effort low >/dev/null 2>&1
 case "$(cat "$launch_log")" in
-  *'-m override-model --ask-for-approval never'*) ;;
+  *'-m override-model -c model_reasoning_effort=low -c developer_instructions='*'--ask-for-approval never'*) ;;
   *)
-    printf 'not ok - --orch did not override only the launched root model\n' >&2
+    printf 'not ok - --model/--effort did not override the launched root settings\n' >&2
     cat "$launch_log" >&2
     exit 1
     ;;
@@ -1101,6 +1144,18 @@ import sys, tomllib
 with open(sys.argv[1], "rb") as source:
     config = tomllib.load(source)
 assert config["model"] == "gpt-5.6-sol"
-assert config["model_reasoning_effort"] == "high"
+assert config["model_reasoning_effort"] == "medium"
 PY
-printf 'ok - --orch overrides the launched model while generated effort remains high\n'
+printf 'ok - runtime model/effort overrides preserve generated lean defaults\n'
+
+orchestrate_log="$tmp/orchestrate.args"
+LAUNCH_LOG="$orchestrate_log" run_mixo "$install_home" "$install_mixo_home" --orchestrate --review >/dev/null 2>&1
+case "$(cat "$orchestrate_log")" in
+  *'developer_instructions=# Orchestrator mode (mixo)'*'## Explicit review mode'*'--ask-for-approval never'*) ;;
+  *)
+    printf 'not ok - --orchestrate --review did not compose the delegated review prompt\n' >&2
+    cat "$orchestrate_log" >&2
+    exit 1
+    ;;
+esac
+printf 'ok - orchestrator and explicit review modes compose at launch\n'

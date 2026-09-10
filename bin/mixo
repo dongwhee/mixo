@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
-# mixo — launch OpenAI Codex CLI as a plan-only orchestrator.
-# Source/code implementation is delegated to worker sub-agents (spawn_agent); a
-# PreToolUse guard blocks the ROOT's non-doc-format/source apply_patch edits
-# while allowing .mixo plans, docs-format files (.md/.mdx/.rst/.adoc), and
-# write-capable workers'. Subagents inherit the parent runtime sandbox, so the
-# root profile must allow workspace and git metadata writes.
+# mixo — launch a cost-aware OpenAI Codex CLI profile.
+# The default lean mode lets the root work directly. Optional orchestrator mode
+# delegates source edits; the PreToolUse guard switches behavior through the
+# launch-scoped MIXO_MODE environment variable.
 #
 # Isolation: mixo manages its OWN CODEX_HOME ($MIXO_HOME, default ~/.mixo/home)
 # and NEVER writes into the user's real ~/.codex (it only symlinks auth.json).
@@ -15,8 +13,10 @@
 #   uninstall  remove the symlink, restore backup ($MIXO_HOME is left in place)
 #   update     git pull the repo, then refresh the provisioned $MIXO_HOME
 #
-# Usage:  mixo [--orch MODEL] [--advisor codex|claude]
-#                                 plan-only orchestrator (GPT-5.6 Sol/high, guard active)
+# Usage:  mixo [--model MODEL] [--effort LEVEL] [--review] [--orchestrate]
+#                                 lean direct worker (GPT-5.6 Sol/medium)
+#         mixo [--orch MODEL]     compatibility alias for --model
+#              [--advisor codex|claude]
 #                                 advisor: codex built-in subagent (default) or Claude helper
 #         mixo --help
 #
@@ -57,12 +57,13 @@ shell_quote() {
   printf "'%s'" "$quoted"
 }
 
-render_prompt() {
+render_prompt_file() {
+  local source="$1"
   local line
   while IFS= read -r line || [ -n "$line" ]; do
     line=${line//'{{ADVISOR_CMD}}'/$advisor_cmd}
     printf '%s\n' "$line"
-  done <"$prompt_file"
+  done <"$source"
 }
 
 self=$(resolve_self "$0")
@@ -70,15 +71,19 @@ repo=$(cd "$(dirname "$self")/.." && pwd)
 
 MIXO_HOME=${MIXO_HOME:-$HOME/.mixo/home}
 managed_marker_content="mixo-managed-v1"
-managed_artifacts=".mixo-managed config.toml hooks.json auth.json agents rules"
+managed_artifacts=".mixo-managed config.toml hooks.json auth.json AGENTS.md agents skills rules"
 # User-managed config overlay, appended verbatim to the generated config.toml by
 # provisioning. Never overwritten by provisioning — this is the stable place for
 # manual config customizations to survive re-provisioning.
 local_overlay="$MIXO_HOME/config.local.toml"
 guard="$repo/scripts/guard.sh"
 guard_cmd="bash $(shell_quote "$guard")"
-prompt_file="$repo/prompts/orchestrator-prompt.md"
+prompt_file="$repo/prompts/lean-prompt.md"
+orchestrator_prompt_file="$repo/prompts/orchestrator-prompt.md"
+global_agents_src="$repo/prompts/global-agents.md"
+global_agents_marker="<!-- mixo-managed-global-agents-v1 -->"
 agent_src_dir="$repo/agents"
+skill_src_dir="$repo/skills"
 rules_src="$repo/rules/git.rules"
 advisor_src="$repo/scripts/advisor.sh"
 advisor_cmd="bash $(shell_quote "$advisor_src")"
@@ -380,7 +385,7 @@ write_config_files() {
   if [ -f "$MIXO_HOME/hooks.json" ]; then
     old_hooks_hash=$(sha256_file "$MIXO_HOME/hooks.json") || return 1
   fi
-  prompt_json=$(render_prompt | jq -Rs '.') || return 1
+  prompt_json=$(render_prompt_file "$prompt_file" | jq -Rs '.') || return 1
   printf '%s\n' "$managed_marker_content" >"$output_dir/.mixo-managed" || return 1
 
   # hooks.json: monitor patch, shell execution, and interactive shell input.
@@ -415,7 +420,7 @@ JSON
   {
     printf 'developer_instructions = %s\n\n' "$prompt_json"
     printf 'model = "gpt-5.6-sol"\n'
-    printf 'model_reasoning_effort = "high"\n\n'
+    printf 'model_reasoning_effort = "medium"\n\n'
     printf 'default_permissions = "mixo-orchestrator"\n\n'
     if [ -f "$local_overlay" ]; then
       printf '# ---- user overlay (%s) ----\n' "$local_overlay"
@@ -571,9 +576,9 @@ with open(prompt_path, encoding="utf-8") as source:
 instructions = config.get("developer_instructions")
 assert isinstance(instructions, str)
 sentinels = (
-    "Orchestrator mode (mixo)",
-    "PLAN-ONLY for code/config/source changes",
-    "`.mixo/plans/` to a worker sub-agent",
+    "Lean mode (mixo)",
+    "Handle routine investigation, implementation, and verification yourself",
+    "Never invoke an advisor automatically",
 )
 for sentinel in sentinels:
     assert sentinel in source_prompt
@@ -801,6 +806,24 @@ write_agent_files() {
   done
 }
 
+write_skill_files() {
+  local output_dir="$1" name src
+  mkdir -p "$output_dir/skills" || return 1
+  if [ -d "$MIXO_HOME/skills" ]; then
+    cp -R "$MIXO_HOME/skills/." "$output_dir/skills/" || return 1
+  fi
+
+  for name in mixo-advisor mixo-review; do
+    src="$skill_src_dir/$name"
+    if [ ! -f "$src/SKILL.md" ] || [ ! -f "$src/agents/openai.yaml" ]; then
+      echo "mixo: skill source is incomplete: $src" >&2
+      return 1
+    fi
+    rm -rf "$output_dir/skills/$name" || return 1
+    cp -R "$src" "$output_dir/skills/$name" || return 1
+  done
+}
+
 write_rule_files() {
   local output_dir="$1"
   mkdir -p "$output_dir/rules" || return 1
@@ -812,6 +835,31 @@ write_rule_files() {
     return 1
   fi
   cp "$rules_src" "$output_dir/rules/git.rules" || return 1
+}
+
+write_global_agents_file() {
+  local output_dir="$1"
+  if [ ! -f "$global_agents_src" ]; then
+    echo "mixo: global AGENTS.md source missing: $global_agents_src" >&2
+    return 1
+  fi
+  cp "$global_agents_src" "$output_dir/AGENTS.md" || return 1
+}
+
+validate_global_agents_ownership() {
+  local target="$MIXO_HOME/AGENTS.md" first_line
+  if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+    return 0
+  fi
+  if [ ! -f "$target" ] || [ -L "$target" ]; then
+    echo "mixo: refusing unmanaged global instructions path: $target" >&2
+    return 1
+  fi
+  IFS= read -r first_line <"$target" || first_line=""
+  if [ "$first_line" != "$global_agents_marker" ]; then
+    echo "mixo: refusing to overwrite unmanaged global instructions: $target" >&2
+    return 1
+  fi
 }
 
 validate_staged_home() {
@@ -830,7 +878,11 @@ PY
     echo "mixo: generated hooks.json is invalid JSON." >&2
     return 1
   }
-  python3 - "$stage/config.toml" "$stage/agents" <<'PY' || return 1
+  if ! cmp -s "$stage/AGENTS.md" "$global_agents_src"; then
+    echo "mixo: generated global AGENTS.md is invalid." >&2
+    return 1
+  fi
+  python3 - "$stage/config.toml" "$stage/agents" "$stage/skills" <<'PY' || return 1
 import glob, os, sys, tomllib
 paths = [sys.argv[1], *glob.glob(os.path.join(sys.argv[2], "*.toml"))]
 if len(paths) < 2:
@@ -838,6 +890,15 @@ if len(paths) < 2:
 for path in paths:
     with open(path, "rb") as source:
         tomllib.load(source)
+for name in ("mixo-advisor", "mixo-review"):
+    root = os.path.join(sys.argv[3], name)
+    with open(os.path.join(root, "SKILL.md"), encoding="utf-8") as source:
+        skill = source.read()
+    with open(os.path.join(root, "agents", "openai.yaml"), encoding="utf-8") as source:
+        metadata = source.read()
+    assert skill.startswith("---\nname: " + name + "\n")
+    assert "[TODO" not in skill
+    assert "allow_implicit_invocation: false" in metadata
 PY
   codex execpolicy check --pretty --rules "$stage/rules/git.rules" -- git status >/dev/null || {
     echo "mixo: generated execpolicy rules failed validation." >&2
@@ -898,6 +959,10 @@ provision_home() {
     echo "mixo: orchestrator prompt not found at $prompt_file" >&2
     return 1
   fi
+  if [ ! -f "$global_agents_src" ]; then
+    echo "mixo: global AGENTS.md source not found at $global_agents_src" >&2
+    return 1
+  fi
   if ! command -v codex >/dev/null 2>&1; then
     echo "mixo: 'codex' not found on PATH." >&2
     return 1
@@ -912,13 +977,16 @@ provision_home() {
     return 1
   fi
   validate_home_ownership || return 1
+  validate_global_agents_ownership || return 1
 
   mkdir -p "$MIXO_HOME" || return 1
   stage=$(mktemp -d "$MIXO_HOME/.provision.XXXXXX") || return 1
   rollback=$(mktemp -d "$MIXO_HOME/.rollback.XXXXXX") || { rm -rf "$stage"; return 1; }
 
   if ! write_config_files "$stage" \
+    || ! write_global_agents_file "$stage" \
     || ! write_agent_files "$stage" \
+    || ! write_skill_files "$stage" \
     || ! write_rule_files "$stage" \
     || ! validate_staged_home "$stage"; then
     echo "mixo: provisioning generation/validation failed; previous managed state was preserved." >&2
@@ -958,7 +1026,7 @@ provision_home() {
   fi
 
   rm -rf "$stage" "$rollback"
-  echo "mixo: provisioned validated config, hooks, auth, agents, and rules in $MIXO_HOME" >&2
+  echo "mixo: provisioned validated config, hooks, auth, AGENTS.md, agents, skills, and rules in $MIXO_HOME" >&2
   if [ -f "$local_overlay" ]; then
     echo "mixo: merged user overlay $local_overlay into config.toml" >&2
   else
@@ -967,7 +1035,7 @@ provision_home() {
   fi
 
   echo >&2
-  echo "mixo: provisioning complete. Run 'mixo' to start the plan-only orchestrator." >&2
+  echo "mixo: provisioning complete. Run 'mixo' for lean mode or 'mixo --orchestrate' for delegated mode." >&2
   echo "mixo: NOTE — trust is bound to the guard's path ($guard)." >&2
   echo "      Moving this repo changes that path and invalidates trust; run 'mixo install' to refresh it." >&2
 }
@@ -1064,20 +1132,22 @@ PY
 
 usage() {
   cat <<'EOF'
-mixo — launch OpenAI Codex CLI as a plan-only orchestrator.
-Source/code edits are delegated to worker sub-agents; root may write .mixo plans
-and docs-format files (.md/.mdx/.rst/.adoc) directly.
+mixo — launch a cost-aware OpenAI Codex CLI profile.
+The default lean mode works directly and delegates only when context isolation,
+parallelism, or independent review is worth another model call.
 Common destructive git forms are denied by the guard and direct-argv execpolicy.
 
 Usage:
-  mixo [--orch MODEL] [--advisor codex|claude]
-                              plan-only orchestrator (GPT-5.6 Sol/high, guard active)
+  mixo [--model MODEL] [--effort low|medium|high|xhigh] [--review]
+                              lean direct worker (GPT-5.6 Sol/medium)
+  mixo --orchestrate [--model MODEL] [--effort LEVEL] [--review]
+                              plan-only delegated workflow
   mixo install [--with-code-review-graph | --without-code-review-graph]
   mixo uninstall | update
   mixo --help | -h
 
-The orchestrator runs unattended (never prompts for approval). Subagents inherit
-the parent sandbox; workflow source-edit limits use the hook guard and role
+Sessions run unattended (never prompt for approval). Subagents inherit the
+parent sandbox. Orchestrator source-edit limits use the hook guard and role
 instructions. This is not a hostile-input sandbox or a complete shell parser.
 
 Commands:
@@ -1093,11 +1163,13 @@ Options:
                  enable/install and register the optional query-only MCP server
   --without-code-review-graph
                  omit mixo's generated MCP registration (does not uninstall it)
-  --orch MODEL   model-only override (passed to codex -m). Default model:
-                 gpt-5.6-sol. Orchestrator effort remains high.
+  --model MODEL  root model override (passed to codex -m); --orch is an alias
+  --effort LEVEL root reasoning effort override; default: medium
+  --orchestrate  force source edits through implementer subagents
+  --review       require one independent advisor review after mutating work
   --advisor BACKEND
                  advisor backend: codex (default built-in advisor subagent,
-                 gpt-5.6-sol, effort xhigh) or claude (external Claude helper; model
+                 gpt-6-astra, effort high) or claude (external Claude helper; model
                  default: opus). Can also be set with MIXO_ADVISOR_BACKEND.
 
 Any other arguments are passed through to codex.
@@ -1154,13 +1226,22 @@ validate_advisor_backend() {
   esac
 }
 
-orch=""
+model=""
+effort=""
+mode="lean"
+review=0
 advisor_backend=""
 args=()
 while [ $# -gt 0 ]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
-    --orch)    orch=${2:?--orch needs a value}; shift 2 ;;
+    --model|--orch) model=${2:?$1 needs a value}; shift 2 ;;
+    --effort)
+      effort=${2:?--effort needs a value}
+      case "$effort" in low|medium|high|xhigh) ;; *) echo "mixo: invalid effort '$effort' (expected: low, medium, high, or xhigh)." >&2; exit 2 ;; esac
+      shift 2 ;;
+    --orchestrate) mode="orchestrate"; shift ;;
+    --review) review=1; shift ;;
     --advisor) advisor_backend=${2:?--advisor needs a value}; validate_advisor_backend "$advisor_backend"; shift 2 ;;
     *)         args+=("$1"); shift ;;
   esac
@@ -1176,13 +1257,30 @@ if ! trust_present; then
 fi
 
 codex_args=()
-[ -n "$orch" ] && codex_args+=(-m "$orch")
+[ -n "$model" ] && codex_args+=(-m "$model")
+[ -n "$effort" ] && codex_args+=(-c "model_reasoning_effort=$effort")
 
-# Plan-only: permissions come from $MIXO_HOME/config.toml default_permissions.
-# Never auto-approve so the root cannot escalate. Guard active.
+if [ "$mode" = "orchestrate" ]; then
+  runtime_prompt=$(render_prompt_file "$orchestrator_prompt_file") || exit 1
+else
+  runtime_prompt=$(render_prompt_file "$prompt_file") || exit 1
+fi
+if [ "$review" -eq 1 ]; then
+  runtime_prompt="$runtime_prompt
+
+## Explicit review mode
+
+For any mutating task, invoke the advisor exactly once after implementation and
+focused verification, then address material findings before declaring success.
+Do not invoke it for a read-only answer or when no repository state changed."
+fi
+codex_args+=(-c "developer_instructions=$runtime_prompt")
+
+# Permissions come from $MIXO_HOME/config.toml. Never prompt for approval; the
+# guard and execpolicy remain active in both modes.
 codex_args+=(--ask-for-approval never)
 
-env_args=(CODEX_HOME="$MIXO_HOME")
+env_args=(CODEX_HOME="$MIXO_HOME" MIXO_MODE="$mode")
 [ -n "$advisor_backend" ] && env_args+=(MIXO_ADVISOR_BACKEND="$advisor_backend")
 
 exec env "${env_args[@]}" codex "${codex_args[@]}" "${args[@]+"${args[@]}"}"

@@ -1,0 +1,6 @@
+interface:
+  display_name: "Mixo Advisor"
+  short_description: "Ask Astra for a focused second opinion"
+  default_prompt: "Use $mixo-advisor to review this question."
+policy:
+  allow_implicit_invocation: false

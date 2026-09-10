@@ -69,6 +69,19 @@ expect_rc() {
   printf 'ok - %s\n' "$name"
 }
 
+expect_rc_mode() {
+  local want="$1" name="$2" mode="$3" payload="$4" out rc
+  set +e
+  out=$(printf '%s' "$payload" | MIXO_MODE="$mode" bash "$guard" 2>&1)
+  rc=$?
+  set -e
+  if [ "$rc" -ne "$want" ]; then
+    printf 'not ok - %s: expected rc %s got %s\n%s\n' "$name" "$want" "$rc" "$out" >&2
+    exit 1
+  fi
+  printf 'ok - %s\n' "$name"
+}
+
 root_doc_patch='*** Begin Patch
 *** Update File: README.md
 @@
@@ -110,13 +123,14 @@ expect_rc 0 "worker apply_patch allowed" "$(payload_apply_patch "agent-1w" "work
 expect_rc 2 "advisor apply_patch denied" "$(payload_apply_patch "agent-2" "advisor" "$root_doc_patch")"
 expect_rc 2 "unknown subagent apply_patch denied" "$(payload_apply_patch "agent-unknown" "future-role" "$root_source_patch")"
 expect_rc 2 "missing subagent role apply_patch denied" "$(payload_apply_patch "agent-missing" "" "$root_source_patch")"
-expect_rc 2 "root source apply_patch denied" "$(payload_apply_patch "" "" "$root_source_patch")"
+expect_rc 0 "lean root source apply_patch allowed" "$(payload_apply_patch "" "" "$root_source_patch")"
+expect_rc_mode 2 "orchestrator root source apply_patch denied" orchestrate "$(payload_apply_patch "" "" "$root_source_patch")"
 
 expect_rc 0 "root empty write_stdin poll allowed" "$(payload_write_stdin "" "" "")"
 expect_rc 0 "root Ctrl-C write_stdin allowed" "$(payload_write_stdin "" "" $'\003')"
 expect_rc 0 "readonly Ctrl-D write_stdin allowed" "$(payload_write_stdin "agent-read" "advisor" $'\004')"
-expect_rc 2 "root printable write_stdin denied" "$(payload_write_stdin "" "" "echo hi")"
-expect_rc 2 "root newline write_stdin denied" "$(payload_write_stdin "" "" $'\n')"
+expect_rc 0 "lean root printable write_stdin allowed" "$(payload_write_stdin "" "" "echo hi")"
+expect_rc_mode 2 "orchestrator root newline write_stdin denied" orchestrate "$(payload_write_stdin "" "" $'\n')"
 expect_rc 2 "readonly escape sequence write_stdin denied" "$(payload_write_stdin "agent-read" "code-investigator" $'\033[A')"
 expect_rc 2 "unknown role printable write_stdin denied" "$(payload_write_stdin "agent-unknown" "future-role" "make test")"
 expect_rc 2 "missing role printable write_stdin denied" "$(payload_write_stdin "agent-missing" "" "make test")"
@@ -126,7 +140,8 @@ expect_rc 2 "write_stdin missing session_id denied" "$(payload_write_stdin "" ""
 
 expect_rc 0 "root read-only shell allowed" "$(payload_exec "" "" "rg --files")"
 expect_rc 0 "root plan mkdir allowed" "$(payload_exec "" "" "mkdir -p .mixo/plans/archive")"
-expect_rc 2 "root shell redirect edit denied" "$(payload_exec "" "" "printf hi > README.md")"
+expect_rc 0 "lean root shell redirect edit allowed" "$(payload_exec "" "" "printf hi > README.md")"
+expect_rc_mode 2 "orchestrator root shell redirect edit denied" orchestrate "$(payload_exec "" "" "printf hi > README.md")"
 expect_rc 2 "read-only shell edit denied" "$(payload_exec "agent-3" "code-investigator" "sed -i '' s/a/b/ README.md")"
 expect_rc 2 "unknown role shell edit denied" "$(payload_exec "agent-unknown" "future-role" "touch README.md")"
 expect_rc 2 "missing role shell edit denied" "$(payload_exec "agent-missing" "" "touch README.md")"
@@ -162,8 +177,8 @@ expect_rc 0 "branch creation allowed" "$(payload_exec "agent-4" "git-runner" "gi
 expect_rc 0 "branch rename allowed" "$(payload_exec "agent-4" "git-runner" "git branch -m old new")"
 expect_rc 0 "branch copy allowed" "$(payload_exec "agent-4" "git-runner" "git branch -c old new")"
 
-expect_rc 2 "root numeric stdout redirect denied" "$(payload_exec "" "" "printf hi 1>README.md")"
-expect_rc 2 "root numeric stderr redirect denied" "$(payload_exec "" "" "command 2>errors.log")"
+expect_rc 0 "lean root numeric stdout redirect allowed" "$(payload_exec "" "" "printf hi 1>README.md")"
+expect_rc_mode 2 "orchestrator root numeric stderr redirect denied" orchestrate "$(payload_exec "" "" "command 2>errors.log")"
 expect_rc 0 "root dev-null redirect allowed" "$(payload_exec "" "" "command -v jq 2>/dev/null")"
 expect_rc 2 "absolute touch denied" "$(payload_exec "agent-read" "code-investigator" "/usr/bin/touch README.md")"
 expect_rc 2 "absolute sed in-place denied" "$(payload_exec "agent-read" "code-investigator" "/usr/bin/sed -i '' s/a/b/ README.md")"
