@@ -41,8 +41,30 @@ subagent request. `$mixo-review` defaults to the current worktree diff and does
 not authorize fixes; `$mixo-advisor` accepts a focused question or plan.
 
 `--orch MODEL` remains a compatibility alias for `--model MODEL`. Other
-arguments pass through to `codex`. Sessions run with approval prompts disabled;
-the configured permission profile, hook, and Git execpolicy remain active.
+arguments pass through to `codex`. Sessions keep the workspace permission profile
+and ask for approval when a command needs access beyond the sandbox.
+
+### Permissions and iOS Simulator
+
+```bash
+mixo                              # workspace sandbox; approval when needed
+mixo --full-access                # host access for iOS Simulator; no approval prompts
+mixo --ask-for-approval never      # workspace sandbox; blocked commands stay blocked
+```
+
+`--full-access` selects Codex's built-in `:danger-full-access` profile for that
+session. It removes the Codex sandbox's filesystem and service restrictions;
+commands can access files outside the project with your OS user's permissions.
+The hook and Git rules stay configured, but are workflow guardrails, not a
+replacement sandbox. An explicit `-a` / `--ask-for-approval` overrides the mode's
+approval default.
+
+Simulator needs access to files under `~/Library` and the CoreSimulator service;
+adding writable directories alone may not resolve service connection failures.
+Start a new session from your regular terminal with `mixo --full-access` for
+this workflow. This cannot remove restrictions imposed by an enclosing app or
+managed environment, or change the permissions of an already running session.
+See the [official permissions documentation](https://learn.chatgpt.com/docs/permissions).
 
 ### Routing policy
 

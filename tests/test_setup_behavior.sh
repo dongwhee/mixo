@@ -1132,7 +1132,7 @@ printf 'ok - help does not list setup as a public command\n'
 launch_log="$tmp/launch.args"
 LAUNCH_LOG="$launch_log" run_mixo "$install_home" "$install_mixo_home" --model override-model --effort low >/dev/null 2>&1
 case "$(cat "$launch_log")" in
-  *'-m override-model -c model_reasoning_effort=low -c developer_instructions='*'--ask-for-approval never'*) ;;
+  *'-m override-model -c model_reasoning_effort=low -c developer_instructions='*'--ask-for-approval on-request'*) ;;
   *)
     printf 'not ok - --model/--effort did not override the launched root settings\n' >&2
     cat "$launch_log" >&2
@@ -1151,7 +1151,7 @@ printf 'ok - runtime model/effort overrides preserve generated lean defaults\n'
 orchestrate_log="$tmp/orchestrate.args"
 LAUNCH_LOG="$orchestrate_log" run_mixo "$install_home" "$install_mixo_home" --orchestrate --review >/dev/null 2>&1
 case "$(cat "$orchestrate_log")" in
-  *'developer_instructions=# Orchestrator mode (mixo)'*'## Explicit review mode'*'--ask-for-approval never'*) ;;
+  *'developer_instructions=# Orchestrator mode (mixo)'*'## Explicit review mode'*'--ask-for-approval on-request'*) ;;
   *)
     printf 'not ok - --orchestrate --review did not compose the delegated review prompt\n' >&2
     cat "$orchestrate_log" >&2
@@ -1159,3 +1159,50 @@ case "$(cat "$orchestrate_log")" in
     ;;
 esac
 printf 'ok - orchestrator and explicit review modes compose at launch\n'
+
+assert_approval_launch() {
+  local expected="$1"
+  shift
+  LAUNCH_LOG="$launch_log" run_mixo "$install_home" "$install_mixo_home" "$@" >/dev/null 2>&1
+  python3 - "$launch_log" "$expected" <<'PY'
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text()
+assert text.count('--ask-for-approval ') == 1, text
+assert '--ask-for-approval ' + sys.argv[2] in text, text
+PY
+}
+assert_approval_launch on-request
+if grep -q ':danger-full-access' "$launch_log"; then
+  printf 'not ok - default launch enabled full access\n' >&2
+  exit 1
+fi
+assert_approval_launch never --full-access
+if ! grep -Fq 'default_permissions=":danger-full-access"' "$launch_log"; then
+  printf 'not ok - full access did not select the built-in permission profile\n' >&2
+  exit 1
+fi
+assert_approval_launch on-request --full-access -a on-request
+assert_approval_launch on-request --ask-for-approval=on-request --full-access
+assert_approval_launch never --ask-for-approval never
+assert_approval_launch on-request -a never -a on-request
+assert_approval_launch on-request -- --full-access
+if grep -q ':danger-full-access' "$launch_log"; then
+  printf 'not ok - prompt after -- enabled full access\n' >&2
+  exit 1
+fi
+for invalid in missing empty unknown equals-empty; do
+  case "$invalid" in
+    missing) permission_args=(--ask-for-approval) ;;
+    empty) permission_args=(-a '') ;;
+    unknown) permission_args=(--ask-for-approval untrusted) ;;
+    equals-empty) permission_args=(--ask-for-approval=) ;;
+  esac
+  rm -f "$launch_log"
+  rc=0
+  LAUNCH_LOG="$launch_log" run_mixo "$install_home" "$install_mixo_home" "${permission_args[@]}" >"$tmp/permission-error.out" 2>&1 || rc=$?
+  if [ "$rc" -ne 2 ] || [ -e "$launch_log" ]; then
+    printf 'not ok - invalid approval policy (%s) was not rejected before launch\n' "$invalid" >&2
+    exit 1
+  fi
+done
+printf 'ok - permission defaults, full access, explicit approvals, and invalid inputs\n'

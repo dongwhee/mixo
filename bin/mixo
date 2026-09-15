@@ -1146,9 +1146,11 @@ Usage:
   mixo uninstall | update
   mixo --help | -h
 
-Sessions run unattended (never prompt for approval). Subagents inherit the
-parent sandbox. Orchestrator source-edit limits use the hook guard and role
-instructions. This is not a hostile-input sandbox or a complete shell parser.
+Sessions keep the workspace sandbox and ask for approval when needed.
+Use --full-access for host tools such as iOS Simulator (no sandbox or prompts).
+Subagents inherit the parent sandbox. Orchestrator source-edit limits use the
+hook guard and role instructions. This is not a hostile-input sandbox or a
+complete shell parser.
 
 Commands:
   install     provision $MIXO_HOME, then symlink mixo into ~/.local/bin
@@ -1167,6 +1169,10 @@ Options:
   --effort LEVEL root reasoning effort override; default: medium
   --orchestrate  force source edits through implementer subagents
   --review       require one independent advisor review after mutating work
+  --full-access  use Codex's full-access permission profile for this session
+                 (host filesystem/service access, approvals default to never)
+  -a, --ask-for-approval on-request|never
+                 override approval policy; default: on-request
   --advisor BACKEND
                  advisor backend: codex (default built-in advisor subagent,
                  gpt-6-astra, effort high) or claude (external Claude helper; model
@@ -1230,10 +1236,13 @@ model=""
 effort=""
 mode="lean"
 review=0
+full_access=0
+approval_policy=""
 advisor_backend=""
 args=()
 while [ $# -gt 0 ]; do
   case "$1" in
+    --) args+=("$@"); break ;;
     -h|--help) usage; exit 0 ;;
     --model|--orch) model=${2:?$1 needs a value}; shift 2 ;;
     --effort)
@@ -1242,10 +1251,28 @@ while [ $# -gt 0 ]; do
       shift 2 ;;
     --orchestrate) mode="orchestrate"; shift ;;
     --review) review=1; shift ;;
+    --full-access) full_access=1; shift ;;
+    -a|--ask-for-approval)
+      if [ $# -lt 2 ]; then
+        echo "mixo: $1 needs on-request or never." >&2
+        exit 2
+      fi
+      approval_policy=$2
+      [ -n "$approval_policy" ] || { echo "mixo: approval policy must not be empty." >&2; exit 2; }
+      shift 2 ;;
+    --ask-for-approval=*)
+      approval_policy=${1#*=}
+      [ -n "$approval_policy" ] || { echo "mixo: approval policy must not be empty." >&2; exit 2; }
+      shift ;;
     --advisor) advisor_backend=${2:?--advisor needs a value}; validate_advisor_backend "$advisor_backend"; shift 2 ;;
     *)         args+=("$1"); shift ;;
   esac
 done
+
+case "$approval_policy" in
+  ""|on-request|never) ;;
+  *) echo "mixo: invalid approval policy '$approval_policy' (expected: on-request or never)." >&2; exit 2 ;;
+esac
 
 if [ -n "${MIXO_ADVISOR_BACKEND:-}" ]; then
   validate_advisor_backend "$MIXO_ADVISOR_BACKEND"
@@ -1276,9 +1303,15 @@ Do not invoke it for a read-only answer or when no repository state changed."
 fi
 codex_args+=(-c "developer_instructions=$runtime_prompt")
 
-# Permissions come from $MIXO_HOME/config.toml. Never prompt for approval; the
-# guard and execpolicy remain active in both modes.
-codex_args+=(--ask-for-approval never)
+# Select a built-in profile instead of mixing legacy sandbox settings with
+# the generated permission profiles. Hooks and Git rules stay configured.
+if [ "$full_access" -eq 1 ]; then
+  codex_args+=(-c 'default_permissions=":danger-full-access"')
+  approval_policy=${approval_policy:-never}
+else
+  approval_policy=${approval_policy:-on-request}
+fi
+codex_args+=(--ask-for-approval "$approval_policy")
 
 env_args=(CODEX_HOME="$MIXO_HOME" MIXO_MODE="$mode")
 [ -n "$advisor_backend" ] && env_args+=(MIXO_ADVISOR_BACKEND="$advisor_backend")
